@@ -107,7 +107,10 @@ services:
       GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
       GF_AUTH_DISABLE_LOGIN_FORM: "false"
       GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
-      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?set GRAFANA_ADMIN_PASSWORD in .env}
+      # 默认值仅供本地开发栈使用；对外部署必须显式设置 GRAFANA_ADMIN_PASSWORD。
+      # 这里刻意不用 `:?` 强制报错——compose 会插值整个文件，一旦缺变量，
+      # 哪怕只想启动 postgres/redis/minio 也会整体失败。
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-evidenceclass-local-dev}
       GF_USERS_ALLOW_SIGN_UP: "false"
       GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /etc/grafana/dashboards/evidenceclass-observability.json
     ports:

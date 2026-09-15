@@ -30,7 +30,7 @@ export function EvidencePage() {
     (isMockApi ? 'job_8f21' : jobsQuery.data?.[0]?.id)
   const evidenceQuery = useQuery({
     queryKey: ['evidence', jobId],
-    queryFn: () => listEvidence(jobId),
+    queryFn: () => listEvidence(jobId as string),
     enabled: Boolean(jobId),
   })
   const [selected, setSelected] = React.useState<string | null>(() =>

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import base64
 import json
 from collections.abc import Mapping
 from datetime import datetime, timezone
+from time import perf_counter
 from typing import Any
 from uuid import UUID
 
@@ -20,6 +22,8 @@ from packages.evidence_engine.renderers import (
     render_json,
     render_markdown,
 )
+from packages.model_gateway.contracts import InvocationContext, VisionRequest
+from packages.model_gateway.interfaces import VisionModel
 from packages.object_storage import ObjectStorageService
 from packages.observability import (
     StageTimeline,
@@ -42,6 +46,7 @@ from packages.persistence.models import (
     AnalysisJob,
     EvidenceItem,
     MediaAsset,
+    Observation,
     ReviewItem,
 )
 
@@ -79,16 +84,98 @@ _NODE_RETRY_TOOL: dict[str, str] = {
     "revise_report": "verify_claims",
 }
 
+#: Instruction handed to the vision model when observing a classroom image. Kept
+#: deliberately narrow: only what is visible, never identity/emotion/ability.
+PERCEPTION_INSTRUCTION = (
+    "Observe this single classroom image and report only facts that are actually "
+    "visible in it. Never infer student identity, emotion, attention level, ability, "
+    "diagnosis, discipline, or whole-lesson quality. Give counts of visible behaviour "
+    "markers, the teacher posture markers you can genuinely see, and list the "
+    "limitations of drawing conclusions from one frame."
+)
+
+
+def _perception_payload(
+    *,
+    mode: str,
+    course_name: str,
+    asset_name: str,
+    observation: Any,
+    regions: list[Any],
+) -> dict[str, Any]:
+    """Shape a vision observation into the deterministic Evidence Engine payload.
+
+    The engine's image/video input is exactly the structure used by
+    ``fixtures/structured/image-demo.json``. Producing that structure here lets a
+    real observation reuse the very same evidence, metric and renderer code path
+    that the structured mode already exercises.
+    """
+
+    teacher = observation.teacher
+    frame = {
+        "frame_id": observation.frame_id,
+        "time": "current image",
+        "visible_student_count": observation.visible_student_count,
+        "student_behaviors": {
+            "focused": observation.focused,
+            "head_down_reading_or_writing": observation.head_down_reading_or_writing,
+            "hand_raised": observation.hand_raised,
+            "discussion": observation.discussion,
+            "distracted": observation.distracted,
+        },
+        "teacher_behaviors": {
+            "teaching": teacher.teaching,
+            "blackboard_writing": teacher.blackboard_writing,
+            "patrolling": teacher.patrolling,
+            "questioning": teacher.questioning,
+            "organizing_discussion": teacher.organizing_discussion,
+            "guiding_students": teacher.guiding_students,
+            "using_slides": teacher.using_slides,
+        },
+        "classroom_stage": "current image",
+        "evidence": list(observation.evidence),
+        "limitations": list(observation.limitations),
+        "confidence": observation.confidence,
+    }
+    payload: dict[str, Any] = {
+        "analysisMode": mode,
+        "courseInfo": {
+            "courseName": course_name,
+            "className": "未提供",
+            "chapter": "未提供",
+            "lessonTime": "current image",
+            "studentCount": observation.visible_student_count,
+        },
+        "observationGoal": PERCEPTION_INSTRUCTION,
+        "sourceFiles": [
+            {"name": asset_name, "type": "image" if mode == "image" else "video"}
+        ],
+        "frames": [frame],
+    }
+    if regions:
+        payload["regionHeatmap"] = {
+            region.region_id: {
+                "visibility": region.visibility,
+                "focus": region.focus,
+                "interaction": region.interaction,
+            }
+            for region in regions
+        }
+    return payload
+
 
 class RuntimeWorker:
     def __init__(
         self,
         session_factory: sessionmaker[Session],
         storage: ObjectStorageService | None = None,
+        vision_model: VisionModel | None = None,
     ) -> None:
         self._sessions = session_factory
         self._events = JobEventService(session_factory)
         self._storage = storage
+        # 感知链路要读图并调用模型；未装配时 image/video 只能跑编排、不产出证据。
+        self._vision = vision_model
 
     def run(self, run_id: UUID | str) -> dict[str, Any]:
         run_uuid = UUID(str(run_id))
@@ -139,7 +226,7 @@ class RuntimeWorker:
                     self._record_media_metrics(run_uuid, request, timeline)
                     if result.final_status == "SUCCEEDED":
                         timeline.measure(
-                            "artifact_ms", self._publish_structured_result, job_id, run_uuid, mode
+                            "artifact_ms", self._publish_result, job_id, run_uuid, mode
                         )
                     return self._finish(run_uuid, result, timeline=timeline)
                 except Exception as exc:  # noqa: BLE001 - worker must persist a stable failure
@@ -201,6 +288,132 @@ class RuntimeWorker:
         with self._sessions() as session:
             job = session.get(AnalysisJob, job_id)
             return job.workspace_id if job is not None else None
+
+    def _publish_result(self, job_id: UUID, run_id: UUID, mode: str) -> None:
+        """Publish evidence and report artifacts for a finished run, by mode."""
+
+        if mode == "structured":
+            self._publish_structured_result(job_id, run_id, mode)
+        elif mode in {"image", "video"}:
+            self._publish_perception_result(job_id, run_id, mode)
+
+    def _publish_perception_result(self, job_id: UUID, run_id: UUID, mode: str) -> None:
+        """Observe the uploaded media with the vision model, then publish evidence.
+
+        The deterministic graph only orchestrates nodes; the actual observation has to
+        happen here, where the object store and the model gateway are reachable. When no
+        vision model is injected the run keeps its earlier behaviour and publishes
+        nothing rather than inventing observations.
+        """
+
+        if self._vision is None or self._storage is None:
+            return
+        with self._sessions() as session:
+            job = session.get(AnalysisJob, job_id)
+            asset = session.scalar(
+                select(MediaAsset)
+                .where(MediaAsset.job_id == job_id, MediaAsset.role == "source")
+                .order_by(MediaAsset.created_at.asc())
+                .limit(1)
+            )
+            if job is None or asset is None:
+                raise ValueError(f"{mode} analysis requires one uploaded source asset")
+            workspace_id = job.workspace_id
+            asset_id = asset.id
+            asset_mime = asset.mime
+            # 建任务时前端把标题放在 metadata.title，goal 是兜底。
+            request_json = job.request_json if isinstance(job.request_json, dict) else {}
+            request_meta = request_json.get("metadata")
+            request_meta = request_meta if isinstance(request_meta, dict) else {}
+            course_name = str(
+                request_meta.get("title") or request_json.get("goal") or "课堂分析"
+            )
+
+        raw = self._storage.read_asset(workspace_id=workspace_id, asset_id=asset_id)
+        data_url = f"data:{asset_mime};base64,{base64.b64encode(raw).decode('ascii')}"
+        started = perf_counter()
+        observed = self._vision.observe(
+            VisionRequest(
+                image_refs=[data_url],
+                instruction=PERCEPTION_INSTRUCTION,
+                context=InvocationContext(
+                    prompt_version="perception.v0.1",
+                    config_version="worker.v0.1",
+                    timeout_seconds=180.0,
+                    max_output_tokens=1024,
+                ),
+            )
+        )
+        record_model_call(observed.metadata.provider, observed.metadata.model)
+        observation = observed.parsed.observation
+        regions = list(observed.parsed.regions)
+
+        with self._sessions() as session, session.begin():
+            session.add(
+                Observation(
+                    job_id=job_id,
+                    asset_id=asset_id,
+                    timestamp_ms=0,
+                    payload_json=observation.model_dump(mode="json"),
+                    schema_version="classroom-observation.v1",
+                )
+            )
+
+        payload = _perception_payload(
+            mode=mode,
+            course_name=course_name,
+            asset_name=f"{job_id}.{asset_mime.split('/')[-1]}",
+            observation=observation,
+            regions=regions,
+        )
+        engine_result = EvidenceEngineService().analyze_payload(payload)
+        contents = {
+            "dashboard": ("text/html", render_html(engine_result).encode("utf-8")),
+            "report": ("text/markdown", render_markdown(engine_result).encode("utf-8")),
+            "evidence": ("text/csv", render_evidence_csv(engine_result).encode("utf-8")),
+            "actions": ("text/csv", render_actions_csv(engine_result).encode("utf-8")),
+            "analysis_result": (
+                "application/json",
+                render_json(engine_result).encode("utf-8"),
+            ),
+        }
+        self._storage.publish_artifacts(
+            workspace_id=workspace_id,
+            job_id=job_id,
+            version=f"run-{run_id}",
+            contents=contents,
+        )
+        with self._sessions() as session, session.begin():
+            existing = set(
+                session.scalars(
+                    select(EvidenceItem.evidence_id).where(EvidenceItem.job_id == job_id)
+                ).all()
+            )
+            for item in engine_result["evidence"]:
+                if item["evidence_id"] not in existing:
+                    session.add(
+                        EvidenceItem(
+                            job_id=job_id,
+                            evidence_id=item["evidence_id"],
+                            source_ref=item["source_ref"],
+                            fact=item["fact"],
+                            limitations=item.get("limitations", []),
+                        )
+                    )
+        self._events.append(
+            job_id=job_id,
+            run_id=run_id,
+            event_type="job.artifacts.published",
+            stage="publish_report",
+            progress=98,
+            message="Vision observation published as evidence and report artifacts",
+            payload={
+                "artifact_kinds": sorted(contents),
+                "evidence_count": len(engine_result["evidence"]),
+                "model": observed.metadata.model,
+                "latency_ms": round((perf_counter() - started) * 1000.0, 1),
+            },
+        )
 
     def _publish_structured_result(self, job_id: UUID, run_id: UUID, mode: str) -> None:
         if mode != "structured" or self._storage is None:

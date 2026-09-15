@@ -41,7 +41,7 @@ export type NavItem = {
 export const navItems: readonly NavItem[] = [
   { to: '/jobs', label: '任务中心', icon: IconTasks, group: '工作台' },
   { to: '/new', label: '新建分析', icon: IconNew, group: '工作台' },
-  { to: '/runs/job_8f21', label: 'Agent Run', icon: IconRun, group: '工作台', match: '/runs' },
+  { to: '/runs', label: 'Agent Run', icon: IconRun, group: '工作台', match: '/runs' },
   { to: '/evidence', label: '证据浏览器', icon: IconEvidence, group: '分析' },
   { to: '/reviews', label: '复核工作台', icon: IconReview, group: '分析' },
   { to: '/results', label: '结果与问答', icon: IconResults, group: '分析' },

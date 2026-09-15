@@ -1,9 +1,10 @@
 import React from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { cancelJob, getRun, isMockApi, rerunJob, streamJobEvents } from '../../api/client'
+import { cancelJob, getRun, isMockApi, listJobs, rerunJob, streamJobEvents } from '../../api/client'
 import type { AgentStep, Job, JobStatus } from '../../types'
 import {
+  EmptyState,
   ErrorState,
   KeyValue,
   LoadingState,
@@ -16,13 +17,22 @@ import { useToast } from '../../components/Toast'
 import { statusText } from '../../lib/constants'
 
 export function RunPage() {
-  const { jobId = 'job_8f21' } = useParams()
+  const { jobId: routeJobId } = useParams()
   const navigate = useNavigate()
   const queryClient = useQueryClient()
   const toast = useToast()
+  // 从侧边栏进入 /runs 时 URL 里没有 id：回退到最近一次任务，而不是写死一个
+  // 演示 id 去打后端（那会被 422 拒绝）。
+  const jobsQuery = useQuery({
+    queryKey: ['jobs'],
+    queryFn: listJobs,
+    enabled: !isMockApi && !routeJobId,
+  })
+  const jobId = routeJobId ?? (isMockApi ? 'job_8f21' : jobsQuery.data?.[0]?.id)
   const runQuery = useQuery({
     queryKey: ['run', jobId],
-    queryFn: () => getRun(jobId),
+    queryFn: () => getRun(jobId as string),
+    enabled: Boolean(jobId),
     refetchInterval: query =>
       query.state.data?.job.status === 'RUNNING' || query.state.data?.job.status === 'QUEUED'
         ? 5_000
@@ -57,6 +67,7 @@ export function RunPage() {
   }, [jobId, queryClient])
 
   const action = async (kind: 'cancel' | 'rerun') => {
+    if (!jobId) return
     setActionError('')
     try {
       if (kind === 'cancel') {
@@ -77,6 +88,19 @@ export function RunPage() {
       setActionError(error instanceof Error ? error.message : '操作失败')
       toast.notify(`操作失败：${error instanceof Error ? error.message : '未知错误'}`, 'danger')
     }
+  }
+
+  if (!jobId) {
+    return (
+      <div className="page">
+        <PageHeader
+          eyebrow="Agent Run"
+          title="Agent Run 详情"
+          description="还没有可查看的执行记录"
+        />
+        <EmptyState message="请先在「新建分析」里提交一份课堂素材，执行记录会出现在这里。" />
+      </div>
+    )
   }
 
   return (

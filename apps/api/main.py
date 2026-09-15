@@ -7,6 +7,7 @@ import re
 import time
 from datetime import datetime, timezone
 from hashlib import sha256
+from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -19,6 +20,8 @@ from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
+from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.staticfiles import StaticFiles
 
 from apps.api.auth import TokenService, hash_password, verify_password
 from apps.api.config import AppSettings
@@ -52,6 +55,7 @@ from apps.api.sse import stream_job_events
 from apps.worker.admission import AdmissionLimits, QueueGuard, estimate_task
 from apps.worker.queue import CeleryTaskQueue, InProcessTaskQueue
 from apps.worker.runtime import RuntimeWorker
+from apps.worker.runtime_bootstrap import build_vision_model
 from packages.agent_runtime.review import ReviewError
 from packages.agent_runtime.state_machines import ReviewDecision
 from packages.object_storage.service import (
@@ -278,7 +282,13 @@ def create_app(
     bus = NotificationBus()
     events = NotifyingJobEventService(session_factory, bus)
     outbox = OutboxPublisher(session_factory)
-    worker = RuntimeWorker(session_factory, storage)
+    # 进程内 worker（inline/manual 模式）需要自己的视觉模型；celery 模式下真正干活的
+    # worker 由 apps.worker.runtime_bootstrap 单独构建，这里就不必加载模型。
+    worker = RuntimeWorker(
+        session_factory,
+        storage,
+        vision_model=None if settings.worker_mode == "celery" else build_vision_model(),
+    )
     if task_queue is not None:
         queue = task_queue
     elif settings.worker_mode == "celery":
@@ -1606,4 +1616,37 @@ def _map_domain_error(exc: Exception) -> APIError:
     return APIError(code or "INVALID_REQUEST", str(exc), status_code=400)
 
 
+def _mount_web_client(application: FastAPI) -> None:
+    """Serve the built web client from the API process so one port carries everything.
+
+    Mounted after every API route, so ``/api``, ``/health`` and ``/metrics`` keep
+    their own handlers. Unknown non-API paths fall through to the client bundle
+    and deep links resolve to ``index.html`` for the browser router to take over.
+    """
+
+    dist = Path(__file__).resolve().parents[2] / "apps" / "web" / "dist"
+    if not (dist / "index.html").is_file():
+        return
+
+    class SpaStaticFiles(StaticFiles):
+        async def get_response(self, path: str, scope: Any) -> Any:
+            # Starlette normalises the incoming path with the platform separator,
+            # so on Windows this arrives as "api\v2\nope". Fold separators before
+            # deciding whether the request belongs to the API surface.
+            probe = path.replace("\\", "/").lstrip("/")
+            is_reserved = probe.startswith(("api/", "health/", "metrics"))
+            try:
+                response = await super().get_response(path, scope)
+            except StarletteHTTPException as exc:
+                if exc.status_code != 404 or is_reserved:
+                    raise
+                return await super().get_response("index.html", scope)
+            if response.status_code == 404 and not is_reserved:
+                return await super().get_response("index.html", scope)
+            return response
+
+    application.mount("/", SpaStaticFiles(directory=dist, html=True), name="web")
+
+
 app = create_app()
+_mount_web_client(app)

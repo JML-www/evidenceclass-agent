@@ -1,7 +1,7 @@
 import React from 'react'
 import { useLocation } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
-import { listArtifacts, listJobs } from '../../api/client'
+import { isMockApi, listArtifacts, listJobs } from '../../api/client'
 import {
   BarMetric,
   Citation,
@@ -35,14 +35,15 @@ type AnalysisResultData = {
 
 export function ResultsPage() {
   const location = useLocation()
-  const jobsQuery = useQuery({ queryKey: ['jobs'], queryFn: listJobs })
+  const jobsQuery = useQuery({ queryKey: ['jobs'], queryFn: listJobs, enabled: !isMockApi })
+  // Mock 模式才回退到演示任务。真实模式必须来自 URL 或任务列表——这里原先写死了
+  // 一个演示 id，使 enabled 恒为真，未选任务时也会真的去请求后端并被 422 拒绝。
   const jobId =
     new URLSearchParams(location.search).get('job_id') ??
-    jobsQuery.data?.[0]?.id ??
-    'job_8f21'
+    (isMockApi ? 'job_8f21' : jobsQuery.data?.[0]?.id)
   const artifactsQuery = useQuery({
     queryKey: ['artifacts', jobId],
-    queryFn: () => listArtifacts(jobId),
+    queryFn: () => listArtifacts(jobId as string),
     enabled: Boolean(jobId),
   })
   const [artifactMessage, setArtifactMessage] = React.useState('')
@@ -102,7 +103,7 @@ export function ResultsPage() {
       <PageHeader
         eyebrow="结果"
         title="结果与问答"
-        description={`本次课堂分析 · ${jobId}`}
+        description={jobId ? `本次课堂分析 · ${jobId}` : '还没有可查看的分析任务'}
         action={
           <div className="header-actions">
             <button className="secondary-button" onClick={openReport}>
@@ -218,7 +219,11 @@ export function ResultsPage() {
               <small className="muted">Evidence-first · 仅基于当前任务证据</small>
             </div>
           </div>
-          <InteractiveQa jobId={jobId} />
+          {jobId ? (
+            <InteractiveQa jobId={jobId} />
+          ) : (
+            <EmptyState message="还没有可提问的分析任务，请先在「新建分析」里提交一份课堂素材。" />
+          )}
         </section>
       </div>
     </div>

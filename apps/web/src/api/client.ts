@@ -3,7 +3,12 @@ import type { AgentStep, Answer, Citation, ConversationMessage, Evidence, Job, R
 import type { CreateJobRequest, JobResponse } from './openapi.generated'
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL ?? '/api/v1'
-const USE_MOCK = import.meta.env.VITE_USE_MOCK_API !== 'false'
+// 未显式配置时按构建模式兜底：开发态保留 Mock 便于纯前端调试，
+// 生产构建连真实后端（单端口托管下前端与 API 同源，走相对路径即可）。
+// 显式设置 VITE_USE_MOCK_API 时以它为准。
+const USE_MOCK = import.meta.env.VITE_USE_MOCK_API
+  ? import.meta.env.VITE_USE_MOCK_API !== 'false'
+  : import.meta.env.DEV
 const mockConversationMessages = new Map<string, ConversationMessage[]>()
 const mockConversations = new Map<string, Conversation>()
 
@@ -60,7 +65,7 @@ function normalizeStepStatus(value: unknown): AgentStep['status'] {
   return 'pending'
 }
 
-export async function listEvidence(jobId = 'job_8f21'): Promise<Evidence[]> {
+export async function listEvidence(jobId: string): Promise<Evidence[]> {
   if (USE_MOCK) return new Promise(resolve => setTimeout(() => resolve(mockEvidence), 180))
   const items = await request<Array<Record<string, unknown>>>(`/jobs/${jobId}/evidence`)
   return items.map((item, index) => ({ id: String(item.evidence_id ?? `EV-${index + 1}`), time: '未知时间', source: String(item.source_ref ?? 'unknown'), tag: '观察', region: '未标注区域', review: '未知', observation: String(item.fact ?? '未提供原始观察'), deterministic: '后端未返回确定性字段', explanation: String(item.limitations ?? '暂无解释'), confidence: 0 }))

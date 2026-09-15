@@ -1,14 +1,17 @@
 import React from 'react'
-import { useNavigate } from 'react-router-dom'
-import { isMockApi, login, register } from '../api/client'
-import { IconLock, IconShield } from '../components/icons'
+import { Link, useLocation, useNavigate } from 'react-router-dom'
+import { isMockApi, login } from '../api/client'
+import { IconArrowRight, IconLock, IconShield } from '../components/icons'
+import { AuthLayout } from './AuthLayout'
+
+type RegisteredState = { email?: string; registered?: boolean } | null
 
 export function AuthPage() {
   const navigate = useNavigate()
-  const [registerMode, setRegisterMode] = React.useState(false)
-  const [email, setEmail] = React.useState('')
+  const location = useLocation()
+  const preset = (location.state ?? null) as RegisteredState
+  const [email, setEmail] = React.useState(preset?.email ?? '')
   const [password, setPassword] = React.useState('')
-  const [workspace, setWorkspace] = React.useState('灵眸智课工作区')
   const [error, setError] = React.useState('')
   const [pending, setPending] = React.useState(false)
 
@@ -17,77 +20,59 @@ export function AuthPage() {
     setPending(true)
     setError('')
     try {
-      const result = registerMode
-        ? await register(email, password, workspace)
-        : await login(email, password)
+      const result = await login(email, password)
       window.localStorage.setItem('evidenceclass.access_token', result.access_token)
       if (result.workspace_id) {
         window.localStorage.setItem('evidenceclass.workspace_id', result.workspace_id)
       }
       navigate('/jobs')
     } catch (requestError) {
-      setError(requestError instanceof Error ? requestError.message : '认证失败')
+      setError(requestError instanceof Error ? requestError.message : '登录失败')
     } finally {
       setPending(false)
     }
   }
 
   return (
-    <div className="auth-page">
-      <form className="auth-panel" onSubmit={submit}>
-        <div className="auth-brand">
-          <span className="brand-mark">灵</span>
-          <span>
-            <b>灵眸智课</b>
-            <small>EvidenceClass Agent</small>
-          </span>
+    <AuthLayout>
+      <header className="auth-card__head">
+        <h1>登录</h1>
+        <p>欢迎回来，继续你的课堂分析工作台。</p>
+      </header>
+
+      {preset?.registered && (
+        <div className="auth-notice" role="status">
+          账号已创建，请使用刚设置的密码登录。
         </div>
+      )}
 
-        <h1>{registerMode ? '创建工作区' : '登录'}</h1>
-        <p>
-          {registerMode
-            ? '创建一个新的工作区，开始课堂学习行为分析。'
-            : '登录后进入证据优先的课堂学习行为分析工作台。'}
-        </p>
-
-        <label className="field-label" htmlFor="auth-email">
+      <form className="auth-form" onSubmit={submit}>
+        <label className="field-label" htmlFor="login-email">
           邮箱
         </label>
         <input
-          id="auth-email"
+          id="login-email"
           type="email"
           required
+          autoFocus={Boolean(preset?.registered)}
           value={email}
           onChange={event => setEmail(event.target.value)}
           autoComplete="email"
+          placeholder="you@example.com"
         />
 
-        <label className="field-label" htmlFor="auth-password">
+        <label className="field-label" htmlFor="login-password">
           密码
         </label>
         <input
-          id="auth-password"
+          id="login-password"
           type="password"
           required
-          minLength={registerMode ? 8 : 1}
           value={password}
           onChange={event => setPassword(event.target.value)}
-          autoComplete={registerMode ? 'new-password' : 'current-password'}
+          autoComplete="current-password"
+          placeholder="请输入密码"
         />
-
-        {registerMode && (
-          <>
-            <label className="field-label" htmlFor="auth-workspace">
-              工作区名称
-            </label>
-            <input
-              id="auth-workspace"
-              required
-              value={workspace}
-              onChange={event => setWorkspace(event.target.value)}
-            />
-          </>
-        )}
 
         {error && (
           <div className="form-error" role="alert">
@@ -95,28 +80,29 @@ export function AuthPage() {
           </div>
         )}
 
-        <button className="primary-button submit-button" disabled={pending}>
-          {pending ? '提交中…' : registerMode ? '注册并进入' : '登录'}
+        <button className="primary-button auth-submit" type="submit" disabled={pending}>
+          {pending ? (
+            '登录中…'
+          ) : (
+            <>
+              登录
+              <IconArrowRight size={16} />
+            </>
+          )}
         </button>
-
-        <button
-          type="button"
-          className="text-button auth-switch"
-          onClick={() => {
-            setRegisterMode(value => !value)
-            setError('')
-          }}
-        >
-          {registerMode ? '已有账号，返回登录' : '首次使用？创建工作区'}
-        </button>
-
-        <div className="auth-foot">
-          <span className="inline">
-            {isMockApi ? <IconShield size={14} /> : <IconLock size={14} />}
-            {isMockApi ? '当前为 Mock 模式，可直接进入' : '真实 API 模式需要工作区身份'}
-          </span>
-        </div>
       </form>
-    </div>
+
+      <p className="auth-alt">
+        还没有账号？
+        <Link to="/register">创建一个工作区</Link>
+      </p>
+
+      <div className="auth-foot">
+        <span className="inline">
+          {isMockApi ? <IconShield size={14} /> : <IconLock size={14} />}
+          {isMockApi ? '当前为 Mock 模式，可直接进入' : '凭据仅用于本工作区鉴权'}
+        </span>
+      </div>
+    </AuthLayout>
   )
 }

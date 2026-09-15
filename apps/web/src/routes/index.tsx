@@ -1,6 +1,7 @@
 import { Navigate, Route, Routes } from 'react-router-dom'
 import { AppShell } from '../app/AppShell'
 import { AuthPage } from '../app/AuthPage'
+import { RegisterPage } from '../app/RegisterPage'
 import { JobsPage } from '../features/jobs/JobsPage'
 import { NewAnalysisPage } from '../features/analysis/NewAnalysisPage'
 import { RunPage } from '../features/run/RunPage'
@@ -15,10 +16,12 @@ export function AppRoutes() {
   return (
     <Routes>
       <Route path="/login" element={<AuthPage />} />
+      <Route path="/register" element={<RegisterPage />} />
       <Route element={<AppShell />}>
         <Route path="/" element={<Navigate to="/jobs" replace />} />
         <Route path="/jobs" element={<JobsPage />} />
         <Route path="/new" element={<NewAnalysisPage />} />
+        <Route path="/runs" element={<RunPage />} />
         <Route path="/runs/:jobId" element={<RunPage />} />
         <Route path="/evidence" element={<EvidencePage />} />
         <Route path="/reviews" element={<ReviewPage />} />
