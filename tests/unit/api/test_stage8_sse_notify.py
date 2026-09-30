@@ -15,6 +15,7 @@ wrapped in ``asyncio.wait_for`` so a regression fails fast instead of hanging CI
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from uuid import UUID, uuid4
 
@@ -22,7 +23,7 @@ from fastapi.testclient import TestClient
 
 from apps.api.auth import hash_password
 from apps.api.config import AppSettings
-from apps.api.event_bus import NotificationBus, NotifyingJobEventService
+from apps.api.event_bus import TERMINAL_EVENT_TYPES, NotificationBus, NotifyingJobEventService
 from apps.api.main import create_app
 from apps.api.sse import stream_job_events
 from apps.worker.queue import InProcessTaskQueue
@@ -249,3 +250,52 @@ def test_sse_closes_after_terminal_event(tmp_path):
     engine.dispose()
 
     assert any("job.succeeded" in chunk for chunk in replayed)
+
+
+def test_sse_frame_exposes_the_cursor_event_name_and_payload(tmp_path):
+    """The wire format the browser client parses.
+
+    The client keys off three things and nothing else: ``id:`` for the
+    ``Last-Event-ID`` resume cursor, ``event:`` for the event type (that is how
+    it knows a terminal event landed and stops reconnecting), and the JSON
+    ``data:`` line for the payload. Pin all three so a refactor of ``frame()``
+    cannot quietly break reconnection.
+    """
+
+    from apps.api.sse import frame
+
+    rendered = frame(
+        {
+            "event_id": 7,
+            "type": "job.succeeded",
+            "job_id": str(uuid4()),
+            "progress": 100,
+            "payload": {"job_status": "SUCCEEDED"},
+        }
+    )
+
+    assert rendered.startswith("id: 7\nevent: job.succeeded\ndata: ")
+    assert rendered.endswith("\n\n"), "every frame must be blank-line terminated"
+    body = json.loads(rendered.split("data: ", 1)[1].strip())
+    assert body["event_id"] == 7
+    assert body["type"] == "job.succeeded"
+    # The terminal status rides in the payload: that is what lets the client
+    # converge the UI without a follow-up GET /jobs/{id}.
+    assert body["payload"]["job_status"] == "SUCCEEDED"
+
+
+def test_terminal_event_types_match_the_client_contract():
+    """The server and the browser must agree on which events end a stream.
+
+    ``apps/web/src/api/client.ts`` declares the same set. If a terminal type is
+    added here without being added there, the client will reconnect forever
+    against a stream that closes immediately -- visible in the server log as an
+    endless repeat of ``GET /jobs/{id}/events``.
+    """
+
+    assert TERMINAL_EVENT_TYPES == {
+        "job.succeeded",
+        "job.failed",
+        "job.cancelled",
+        "job.needs_review",
+    }

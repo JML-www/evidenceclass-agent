@@ -24,6 +24,7 @@ from .contracts import (
     InvocationMetadata,
     ModelUsage,
 )
+from .egress import MEDIA_CHANNEL, guard_external_call, is_loopback_endpoint
 from .errors import (
     DeterministicModelRequestError,
     ModelAuthenticationError,
@@ -73,6 +74,7 @@ class FunAsrHttpAdapter:
             raise ValueError("a FunASR base URL such as http://127.0.0.1:8000 is required")
         if not model_alias.strip():
             raise ValueError("a FunASR model alias is required")
+        self._base_url = normalized
         self._endpoint = f"{normalized}/v1/audio/transcriptions"
         self._health_endpoint = f"{normalized}/health"
         self._model_alias = model_alias
@@ -102,7 +104,19 @@ class FunAsrHttpAdapter:
             raise ModelServerError(f"FunASR service is not ready ({response.status_code})")
         return dict(response.json())
 
+    @property
+    def is_local_endpoint(self) -> bool:
+        """服务是否跑在本机回环地址上。
+
+        本机服务的音频不出机器，因此不受出境策略约束；一旦指向别的主机
+        （哪怕是内网另一台机器），就重新纳入约束。
+        """
+
+        return is_loopback_endpoint(self._base_url)
+
     def transcribe(self, request: AsrRequest) -> AsrResult:
+        if not self.is_local_endpoint:
+            guard_external_call(MEDIA_CHANNEL, provider=self.provider)
         audio = Path(request.audio_ref).resolve(strict=True)
         language = request.language or self._default_language
         started = perf_counter()

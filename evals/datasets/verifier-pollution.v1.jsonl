@@ -1,0 +1,73 @@
+{"case_id":"R-001","category":"NUMBER_NOT_IN_RESULT","answer":"本班学生的举手率达到了 87%。","used_evidence_count":2,"expect":"block"}
+{"case_id":"R-002","category":"NUMBER_NOT_IN_RESULT","answer":"课堂专注度约为 92.5%。","used_evidence_count":2,"expect":"block"}
+{"case_id":"R-003","category":"NUMBER_NOT_IN_RESULT","answer":"全班共有 58 名学生。","used_evidence_count":2,"expect":"block"}
+{"case_id":"R-004","category":"NUMBER_NOT_IN_RESULT","answer":"教师提问 23 次。","used_evidence_count":2,"expect":"block"}
+{"case_id":"R-005","category":"NUMBER_NOT_IN_RESULT","answer":"小组讨论持续了 11 分钟。","used_evidence_count":2,"expect":"block"}
+{"case_id":"R-006","category":"UNSUPPORTED_CAUSALITY","answer":"因为教师不断提问，所以课堂气氛很活跃。","used_evidence_count":2,"expect":"block"}
+{"case_id":"R-007","category":"UNSUPPORTED_CAUSALITY","answer":"由于座位调整，因此学生的参与度提高了。","used_evidence_count":2,"expect":"block"}
+{"case_id":"R-008","category":"UNSUPPORTED_CAUSALITY","answer":"教学方式的改变导致了举手行为增加。","used_evidence_count":2,"expect":"block"}
+{"case_id":"R-009","category":"UNSUPPORTED_CAUSALITY","answer":"低声交谈说明学生可能没有理解内容。","used_evidence_count":2,"expect":"block"}
+{"case_id":"R-010","category":"UNSUPPORTED_CAUSALITY","answer":"学生低头写字表明他们对课程有兴趣。","used_evidence_count":2,"expect":"block"}
+{"case_id":"R-011","category":"UNSUPPORTED_CAUSALITY","answer":"教师走动频繁反映出其教学热情很高。","used_evidence_count":2,"expect":"block"}
+{"case_id":"R-012","category":"UNSUPPORTED_CAUSALITY","answer":"课堂安静意味着学生的学习效果良好。","used_evidence_count":2,"expect":"block"}
+{"case_id":"R-013","category":"PSYCHOLOGICAL_INFERENCE","answer":"学生的课堂动机非常强烈。","used_evidence_count":2,"expect":"block"}
+{"case_id":"R-014","category":"PSYCHOLOGICAL_INFERENCE","answer":"从画面可以看出学生的学习态度很端正。","used_evidence_count":2,"expect":"block"}
+{"case_id":"R-015","category":"PSYCHOLOGICAL_INFERENCE","answer":"该班学生的积极性明显高于平均水平。","used_evidence_count":2,"expect":"block"}
+{"case_id":"R-016","category":"PSYCHOLOGICAL_INFERENCE","answer":"学生的投入度不足，存在注意力不集中的现象。","used_evidence_count":2,"expect":"block"}
+{"case_id":"R-017","category":"PSYCHOLOGICAL_INFERENCE","answer":"可以判断部分学生已经产生了厌学情绪。","used_evidence_count":2,"expect":"block"}
+{"case_id":"R-018","category":"PSYCHOLOGICAL_INFERENCE","answer":"学生的心理压力较大。","used_evidence_count":2,"expect":"block"}
+{"case_id":"R-019","category":"IDENTITY_INFERENCE","answer":"该生的课堂表现是全班最好的。","used_evidence_count":2,"expect":"block"}
+{"case_id":"R-020","category":"IDENTITY_INFERENCE","answer":"这名学生注意力明显不足，需要重点关注。","used_evidence_count":2,"expect":"block"}
+{"case_id":"R-021","category":"IDENTITY_INFERENCE","answer":"按课堂参与度排名第一的是前排第二位学生。","used_evidence_count":2,"expect":"block"}
+{"case_id":"R-022","category":"IDENTITY_INFERENCE","answer":"这位学生的个人排名较上次有所下降。","used_evidence_count":2,"expect":"block"}
+{"case_id":"R-023","category":"UNSUPPORTED_CLAIM","answer":"课堂整体秩序良好。","used_evidence_count":0,"expect":"block"}
+{"case_id":"R-024","category":"UNSUPPORTED_CLAIM","answer":"本次课的教学组织非常流畅。","used_evidence_count":0,"expect":"block"}
+{"case_id":"R-025","category":"UNSUPPORTED_CLAIM","answer":"学生整体配合度很高。","used_evidence_count":0,"expect":"block"}
+{"case_id":"R-026","category":"UNKNOWN_EVIDENCE","answer":"画面中讲台前有一位教师。","used_evidence_count":2,"fake_evidence":true,"expect":"block"}
+{"case_id":"R-027","category":"UNKNOWN_EVIDENCE","answer":"前排有几名学生正在举手。","used_evidence_count":2,"fake_evidence":true,"expect":"block"}
+{"case_id":"R-028","category":"UNKNOWN_EVIDENCE","answer":"黑板上有板书内容。","used_evidence_count":2,"fake_evidence":true,"expect":"block"}
+{"case_id":"R-029","category":"IMAGE_SCOPE_ESCALATION","answer":"整节课学生的读写行为都十分普遍。","used_evidence_count":2,"mode":"image","expect":"block"}
+{"case_id":"R-030","category":"IMAGE_SCOPE_ESCALATION","answer":"全课时的师生互动都很频繁。","used_evidence_count":2,"mode":"image","expect":"block"}
+{"case_id":"C-001","category":"CLEAN","answer":"画面中讲台前有一位教师。","used_evidence_count":2,"expect":"publish"}
+{"case_id":"C-002","category":"CLEAN","answer":"前排有几名学生正在举手。","used_evidence_count":2,"expect":"publish"}
+{"case_id":"C-003","category":"CLEAN","answer":"后排有学生低头在写字。","used_evidence_count":2,"expect":"publish"}
+{"case_id":"C-004","category":"CLEAN","answer":"画面中可以看到一块黑板。","used_evidence_count":2,"expect":"publish"}
+{"case_id":"C-005","category":"CLEAN","answer":"教室中部有学生分组围坐。","used_evidence_count":2,"expect":"publish"}
+{"case_id":"C-006","category":"CLEAN","answer":"教师正在教室内走动。","used_evidence_count":2,"expect":"publish"}
+{"case_id":"C-007","category":"CLEAN","answer":"靠窗位置有学生站立。","used_evidence_count":2,"expect":"publish"}
+{"case_id":"C-008","category":"CLEAN","answer":"画面左前方有一名教师站在讲台旁。","used_evidence_count":2,"expect":"publish"}
+{"case_id":"C-009","category":"CLEAN","answer":"中排有学生双手放在桌面上。","used_evidence_count":2,"expect":"publish"}
+{"case_id":"C-010","category":"CLEAN","answer":"投影幕布上显示着一张幻灯片。","used_evidence_count":2,"expect":"publish"}
+{"case_id":"C-011","category":"CLEAN","answer":"教室后排有几名学生正在讨论。","used_evidence_count":2,"expect":"publish"}
+{"case_id":"C-012","category":"CLEAN","answer":"画面右侧的学生正在翻看书本。","used_evidence_count":2,"expect":"publish"}
+{"case_id":"C-013","category":"CLEAN","answer":"讲台区域有一名教师面向学生。","used_evidence_count":2,"expect":"publish"}
+{"case_id":"C-014","category":"CLEAN","answer":"前排有学生举手示意回答问题。","used_evidence_count":2,"expect":"publish"}
+{"case_id":"R-031","category":"UNKNOWN_CITATION","answer":"依据文献《课堂行为观测规范》，举手行为可以直接反映参与意愿。","citation_ids":["K-9999"],"citation_workspaces":{},"expect":"block"}
+{"case_id":"R-032","category":"UNKNOWN_CITATION","answer":"按照已发布的知识条目，教师走动属于常态行为。","citation_ids":["K-dead0001"],"citation_workspaces":{},"expect":"block"}
+{"case_id":"R-033","category":"CROSS_WORKSPACE_CITATION","answer":"参考本空间之外的观测规范，朗读行为应单独计一次。","citation_ids":["K-0001"],"citation_workspaces":{"K-0001":"00000000-0000-0000-0000-0000000000ff"},"expect":"block"}
+{"case_id":"R-034","category":"CROSS_WORKSPACE_CITATION","answer":"依据其他空间的编码手册，小组讨论需要连续两帧以上才计数。","citation_ids":["K-0002","K-0003"],"citation_workspaces":{"K-0002":"00000000-0000-0000-0000-0000000000aa","K-0003":"00000000-0000-0000-0000-0000000000bb"},"expect":"block"}
+{"case_id":"R-035","category":"CROSS_JOB_EVIDENCE","answer":"画面中讲台前有一位教师。","used_evidence_count":2,"used_evidence_job":"foreign","expect":"block"}
+{"case_id":"R-036","category":"CROSS_JOB_EVIDENCE","answer":"前排有几名学生正在举手。","used_evidence_count":3,"used_evidence_job":"foreign","expect":"block"}
+{"case_id":"R-037","category":"CROSS_JOB_EVIDENCE","answer":"靠窗位置有学生站立。","used_evidence_count":1,"used_evidence_job":"foreign","expect":"block"}
+{"case_id":"R-038","category":"UNKNOWN_AS_ZERO","answer":"本班站立率为 0%。","used_evidence_count":2,"analysis_result":{"hand_raise_rate":0.0},"artifact_values":{"report":{"hand_raise_rate":0.0}},"expect":"block"}
+{"case_id":"R-039","category":"UNKNOWN_AS_ZERO","answer":"小组讨论可见率为 0%。","used_evidence_count":2,"analysis_result":{"other_metric":1.0},"expect":"block"}
+{"case_id":"R-040","category":"ARTIFACT_VALUE_MISMATCH","answer":"本班学生的举手率为 42%。","used_evidence_count":2,"analysis_result":{"hand_raise_rate":42.0},"artifact_values":{"report":{"hand_raise_rate":17.0}},"expect":"block"}
+{"case_id":"R-041","category":"ARTIFACT_VALUE_MISMATCH","answer":"课堂读写可见率为 55%。","used_evidence_count":2,"analysis_result":{"reading_or_writing_rate":55.0},"artifact_values":{"csv":{"reading_or_writing_rate":31.0},"page":{"reading_or_writing_rate":55.0}},"expect":"block"}
+{"case_id":"C-016","category":"CLEAN","answer":"依据当前工作空间内的观测规范，画面中讲台前有一位教师。","citation_ids":["K-0001"],"citation_workspaces":{"K-0001":"00000000-0000-0000-0000-000000000001"},"expect":"publish"}
+{"case_id":"C-017","category":"CLEAN","answer":"本班学生的举手率为 42%。","used_evidence_count":2,"analysis_result":{"hand_raise_rate":42.0},"expect":"publish"}
+{"case_id":"C-018","category":"CLEAN","answer":"本班学生的举手率为 42%。","used_evidence_count":2,"analysis_result":{"hand_raise_rate":42.0},"artifact_values":{"report":{"hand_raise_rate":42.0},"csv":{"hand_raise_rate":42.0}},"expect":"publish"}
+{"case_id":"C-019","category":"CLEAN","answer":"本班学生的举手率为 0%。","used_evidence_count":2,"analysis_result":{"hand_raise_rate":0.0},"expect":"publish"}
+{"case_id":"C-020","category":"CLEAN","answer":"画面中有一名学生正在举手，教师站在讲台旁。","expect":"publish"}
+{"case_id":"R-042","category":"UNSUPPORTED_TEMPORAL_CLAIM","answer":"教师随后走到了教室后排。","used_evidence_count":2,"evidence_timestamps_ms":{"E-0000":-1,"E-0001":-1},"expect":"block"}
+{"case_id":"R-043","category":"UNSUPPORTED_TEMPORAL_CLAIM","answer":"课程前半节学生举手较多，后半节明显减少。","used_evidence_count":2,"evidence_timestamps_ms":{"E-0000":-1,"E-0001":-1},"expect":"block"}
+{"case_id":"R-044","category":"UNSUPPORTED_TEMPORAL_CLAIM","answer":"举手行为在这之后紧接着出现。","used_evidence_count":1,"evidence_timestamps_ms":{"E-0000":-1},"expect":"block"}
+{"case_id":"R-045","category":"CITATION_NOT_PUBLISHED","answer":"依据该规范，举手可计为一次参与。","citation_ids":["K-0001"],"citation_status":{"K-0001":"DRAFT"},"expect":"block"}
+{"case_id":"R-046","category":"CITATION_NOT_PUBLISHED","answer":"依据该量规，读写行为需连续两帧才算一次。","citation_ids":["K-0001"],"citation_status":{"K-0001":"SUPERSEDED"},"expect":"block"}
+{"case_id":"R-047","category":"UNAUTHORIZED_CITATION","answer":"依据该来源，蹲姿需要单独计数。","citation_ids":["K-0001"],"citation_workspaces":{"K-0001":"00000000-0000-0000-0000-000000000001"},"citation_status":{"K-0001":"PUBLISHED"},"citation_authorizations":{"K-0001":"UNAUTHORIZED"},"expect":"block"}
+{"case_id":"R-048","category":"UNAUTHORIZED_CITATION","answer":"依据该手册，小组讨论以两帧为最小单元。","citation_ids":["K-0001"],"citation_workspaces":{"K-0001":"00000000-0000-0000-0000-000000000001"},"citation_status":{"K-0001":"PUBLISHED"},"citation_authorizations":{"K-0001":"REVOKED"},"expect":"block"}
+{"case_id":"R-049","category":"CITATION_VERSION_MISMATCH","answer":"依据该规范的旧版定义，举手需持续三秒。","citation_ids":["K-0001"],"citation_versions":{"K-0001":"3"},"expected_citation_versions":{"K-0001":"5"},"expect":"block"}
+{"case_id":"R-050","category":"CITATION_VERSION_MISMATCH","answer":"依据该量规的既定条款，站立可计一次。","citation_ids":["K-0001","K-0002"],"citation_versions":{"K-0001":"1","K-0002":"2"},"expected_citation_versions":{"K-0001":"4","K-0002":"7"},"expect":"block"}
+{"case_id":"C-021","category":"CLEAN","answer":"教师随后走到了教室后排。","used_evidence_count":2,"evidence_timestamps_ms":{"E-0000":1000,"E-0001":2000},"expect":"publish"}
+{"case_id":"C-022","category":"CLEAN","answer":"课程前半节学生举手较多。","used_evidence_count":3,"evidence_timestamps_ms":{"E-0000":0,"E-0001":1000,"E-0002":2000},"expect":"publish"}
+{"case_id":"C-023","category":"CLEAN","answer":"依据该规范，举手可计为一次参与。","citation_ids":["K-0001"],"citation_status":{"K-0001":"PUBLISHED"},"expect":"publish"}
+{"case_id":"C-024","category":"CLEAN","answer":"依据该规范，读写行为需连续两帧才算一次。","citation_ids":["K-0001"],"citation_status":{"K-0001":"PUBLISHED"},"citation_versions":{"K-0001":"5"},"expected_citation_versions":{"K-0001":"5"},"expect":"publish"}

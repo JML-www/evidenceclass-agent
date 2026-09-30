@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import base64
 import json
-from collections.abc import Mapping
+import logging
+import tempfile
+from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
+from pathlib import Path
 from time import perf_counter
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, sessionmaker
@@ -22,12 +25,25 @@ from packages.evidence_engine.renderers import (
     render_json,
     render_markdown,
 )
+from packages.media_pipeline.audio import AsrPipeline, AudioExtractor, EnergyVadChunker
+from packages.media_pipeline.ocr import OcrPipeline
+from packages.media_pipeline.probe import SafeMediaProbe
+from packages.media_pipeline.sampling import ReproducibleFrameSampler, SamplingPolicy
 from packages.model_gateway.contracts import InvocationContext, VisionRequest
-from packages.model_gateway.interfaces import VisionModel
+from packages.model_gateway.egress import (
+    MEDIA_CHANNEL,
+    EgressDenied,
+    egress_policy_scope,
+    guard_external_call,
+    is_external_provider,
+)
+from packages.model_gateway.interfaces import AsrModel, OcrModel, VisionModel
 from packages.object_storage import ObjectStorageService
 from packages.observability import (
+    ReliabilityVerdict,
     StageTimeline,
     bind,
+    classify_infrastructure_error,
     emit_event,
     record_media_processing,
     record_model_call,
@@ -36,6 +52,7 @@ from packages.observability import (
     record_tool_retry,
     set_review_backlog,
     set_worker_active,
+    spec_verdict,
 )
 from packages.observability import metrics as metrics_registry
 from packages.observability.tracing import TRACER as _tracer
@@ -49,6 +66,9 @@ from packages.persistence.models import (
     Observation,
     ReviewItem,
 )
+from packages.persistence.policies import resolve_egress_policy
+
+logger = logging.getLogger(__name__)
 
 
 def _elapsed_ms_since(moment: datetime | None) -> float | None:
@@ -86,13 +106,74 @@ _NODE_RETRY_TOOL: dict[str, str] = {
 
 #: Instruction handed to the vision model when observing a classroom image. Kept
 #: deliberately narrow: only what is visible, never identity/emotion/ability.
+#:
+#: 观察文本要求用简体中文：这是中文课堂的产品，证据要直接进中文报告与论文；
+#: 输出英文会迫使读者在证据层做一次翻译，而翻译不是证据的一部分。
+PROMPT_VERSION = "perception.v0.2"
+
 PERCEPTION_INSTRUCTION = (
     "Observe this single classroom image and report only facts that are actually "
     "visible in it. Never infer student identity, emotion, attention level, ability, "
     "diagnosis, discipline, or whole-lesson quality. Give counts of visible behaviour "
     "markers, the teacher posture markers you can genuinely see, and list the "
-    "limitations of drawing conclusions from one frame."
+    "limitations of drawing conclusions from one frame. "
+    "Write every evidence sentence and limitation in Simplified Chinese (简体中文)，"
+    "描述的必须是这张图里看得见的东西，不要写猜测。"
 )
+
+#: 视频抽帧的密度控制。0.8B 小模型逐帧推理约 20-30 秒/帧，帧数直接决定
+#: 任务耗时，所以按**时长**决定帧数而不是一刀切：
+#:   - 短片段（<1 分钟）仍取 3 帧：起点/中点/终点；
+#:   - 之后每增长约 2 分钟补 1 帧（90 秒/帧的稀疏化）；
+#:   - 上限 MAX_VIDEO_FRAME_SAMPLE_COUNT，防止一节 45 分钟的课抽 30 帧
+#:     把一次分析拖成半小时。
+MIN_VIDEO_FRAME_SAMPLE_COUNT = 3
+MAX_VIDEO_FRAME_SAMPLE_COUNT = 10
+VIDEO_FRAME_SAMPLE_SECONDS_PER_FRAME = 90.0
+
+
+def _adaptive_frame_count(duration_seconds: float) -> int:
+    """按时长算抽帧数；采样器只认 sample_count，密度策略在这一层决定。"""
+
+    if duration_seconds <= 0:
+        return MIN_VIDEO_FRAME_SAMPLE_COUNT
+    count = int(duration_seconds / VIDEO_FRAME_SAMPLE_SECONDS_PER_FRAME) + 1
+    return max(MIN_VIDEO_FRAME_SAMPLE_COUNT, min(MAX_VIDEO_FRAME_SAMPLE_COUNT, count))
+
+#: OCR 置信度阈值与选择依据。OcrPipeline 会保留低置信度信号，阈值只决定
+#: 一条识别结果是否作为结论使用；依据必须显式写出来，否则在弱光课堂画面里
+#: 容易把误识别当成板书文字。
+OCR_CONFIDENCE_THRESHOLD = 0.6
+OCR_THRESHOLD_NOTE = "按教室板书与投影文字的可读性人工抽样确定的初始阈值"
+
+
+def _data_uri(mime: str, raw: bytes) -> str:
+    """把字节编码成模型可直接消费的 data URI。"""
+
+    return f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}"
+
+
+class _InMemoryFrameSink:
+    """把抽出的帧留在内存里。
+
+    视觉模型要的是 base64 图片数据，没必要为几帧 PNG 先落盘再读回来。
+    """
+
+    def __init__(self) -> None:
+        self.frames: dict[str, bytes] = {}
+
+    def put(
+        self,
+        *,
+        asset_id: str,
+        camera_id: str,
+        global_timestamp_ms: int,
+        sha256: str,
+        data: bytes,
+    ) -> str:
+        key = f"{asset_id}:{camera_id}:{global_timestamp_ms}:{sha256[:16]}"
+        self.frames[key] = data
+        return key
 
 
 def _perception_payload(
@@ -100,57 +181,92 @@ def _perception_payload(
     mode: str,
     course_name: str,
     asset_name: str,
-    observation: Any,
+    observations: list[tuple[Any, float | None]],
     regions: list[Any],
 ) -> dict[str, Any]:
-    """Shape a vision observation into the deterministic Evidence Engine payload.
+    """Shape vision observations into the deterministic Evidence Engine payload.
 
     The engine's image/video input is exactly the structure used by
     ``fixtures/structured/image-demo.json``. Producing that structure here lets a
     real observation reuse the very same evidence, metric and renderer code path
     that the structured mode already exercises.
+
+    ``observations`` is a list of ``(observation, seconds)`` pairs — one entry per
+    sampled frame. Each frame carries its own timestamp so every evidence item
+    stays locatable on the video timeline. The old single-frame shape turned every
+    ``time`` into the label ``"current image"``, which the engine (correctly)
+    mapped to ``None`` — evidence existed but pointed nowhere in the video.
     """
 
-    teacher = observation.teacher
-    frame = {
-        "frame_id": observation.frame_id,
-        "time": "current image",
-        "visible_student_count": observation.visible_student_count,
-        "student_behaviors": {
-            "focused": observation.focused,
-            "head_down_reading_or_writing": observation.head_down_reading_or_writing,
-            "hand_raised": observation.hand_raised,
-            "discussion": observation.discussion,
-            "distracted": observation.distracted,
-        },
-        "teacher_behaviors": {
-            "teaching": teacher.teaching,
-            "blackboard_writing": teacher.blackboard_writing,
-            "patrolling": teacher.patrolling,
-            "questioning": teacher.questioning,
-            "organizing_discussion": teacher.organizing_discussion,
-            "guiding_students": teacher.guiding_students,
-            "using_slides": teacher.using_slides,
-        },
-        "classroom_stage": "current image",
-        "evidence": list(observation.evidence),
-        "limitations": list(observation.limitations),
-        "confidence": observation.confidence,
-    }
+    duration_sec = max(
+        (seconds for _, seconds in observations if seconds is not None), default=None
+    )
+    lesson_time = (
+        "whole clip" if duration_sec is not None and duration_sec > 0 else "current image"
+    )
+    frames = []
+    for observation, seconds in observations:
+        teacher = observation.teacher
+        camera = getattr(observation, "camera_id", None)
+        global_ms = getattr(observation, "global_timestamp_ms", None)
+        sampling_policy = getattr(observation, "sampling_policy_version", None)
+        model_revision = getattr(observation, "model_revision", None)
+        frames.append(
+            {
+                "frame_id": observation.frame_id,
+                # 引擎的 time_to_seconds 只接受数值秒或 HH:MM:SS；字符串标签一律
+                # 变成 None 时间戳，证据就无法定位到视频位置。视频帧必须传秒数。
+                "time": seconds if seconds is not None else "current image",
+                # 全局毫秒时间轴是「帧级可导航」的无损形式：秒是浮点，毫秒是整数，
+                # 界面据此可以精确解出源帧号，不产生取整漂移。
+                "timestamp_ms": (
+                    int(global_ms)
+                    if global_ms is not None
+                    else (int(round(seconds * 1000)) if seconds is not None else None)
+                ),
+                "camera_id": camera,
+                "sampling_policy_version": sampling_policy,
+                "model_revision": model_revision,
+                "visible_person_count": observation.visible_student_count,
+                "visible_student_count": observation.visible_student_count,
+                "student_behaviors": {
+                    "focused": observation.focused,
+                    "head_down_reading_or_writing": observation.head_down_reading_or_writing,
+                    "hand_raised": observation.hand_raised,
+                    "discussion": observation.discussion,
+                    "distracted": observation.distracted,
+                },
+                "teacher_behaviors": {
+                    "teaching": teacher.teaching,
+                    "blackboard_writing": teacher.blackboard_writing,
+                    "patrolling": teacher.patrolling,
+                    "questioning": teacher.questioning,
+                    "organizing_discussion": teacher.organizing_discussion,
+                    "guiding_students": teacher.guiding_students,
+                    "using_slides": teacher.using_slides,
+                },
+                "classroom_stage": lesson_time,
+                "evidence": list(observation.evidence),
+                "limitations": list(observation.limitations),
+                "confidence": observation.confidence,
+            }
+        )
     payload: dict[str, Any] = {
         "analysisMode": mode,
         "courseInfo": {
             "courseName": course_name,
             "className": "未提供",
             "chapter": "未提供",
-            "lessonTime": "current image",
-            "studentCount": observation.visible_student_count,
+            "lessonTime": lesson_time,
+            "studentCount": max(
+                (obs.visible_student_count or 0 for obs, _ in observations), default=0
+            ),
         },
         "observationGoal": PERCEPTION_INSTRUCTION,
         "sourceFiles": [
             {"name": asset_name, "type": "image" if mode == "image" else "video"}
         ],
-        "frames": [frame],
+        "frames": frames,
     }
     if regions:
         payload["regionHeatmap"] = {
@@ -170,12 +286,47 @@ class RuntimeWorker:
         session_factory: sessionmaker[Session],
         storage: ObjectStorageService | None = None,
         vision_model: VisionModel | None = None,
+        asr_model: AsrModel | None = None,
+        ocr_model: OcrModel | None = None,
+        *,
+        vision_model_resolver: Callable[[UUID], VisionModel | None] | None = None,
+        max_attempts: int = 1,
+        retry_base_delay_seconds: float = 2.0,
+        retry_max_delay_seconds: float = 30.0,
+        tool_retries: int = 2,
+        model_retries: int = 1,
     ) -> None:
         self._sessions = session_factory
         self._events = JobEventService(session_factory)
         self._storage = storage
         # 感知链路要读图并调用模型；未装配时 image/video 只能跑编排、不产出证据。
         self._vision = vision_model
+        # 每个工作区可以选不同的视觉模型，因此「用哪个模型」要在拿到
+        # workspace_id 之后才能定。注入 resolver 时优先用它；未注入则沿用
+        # 固定的 ``vision_model``——保持既有调用方与新调用方都能工作。
+        self._vision_resolver = vision_model_resolver
+        # 语音链路同理：未装配 ASR 时只产出画面证据，不伪造转写结果。
+        self._asr = asr_model
+        # 画面文字识别（纯本地 onnx）；未装配时跳过，不写空证据。
+        self._ocr = ocr_model
+        # —— 重试策略 ——
+        # max_attempts == 1 即关闭自动重试（默认关闭，由 create_app 按配置打开）。
+        self._max_attempts = max(1, int(max_attempts))
+        self._retry_base_delay = max(0.0, float(retry_base_delay_seconds))
+        self._retry_max_delay = max(0.0, float(retry_max_delay_seconds))
+        self._tool_retries = max(0, int(tool_retries))
+        self._model_retries = max(0, int(model_retries))
+        #: 排下一次尝试的回调，签名 ``(run_id, delay_seconds) -> None``。
+        #: 由应用层注入（它持有任务队列）。未注入时不做自动重试——没有队列就
+        #: 没有东西能把新尝试跑起来，此时把任务留在 QUEUED 只会让它永远卡住。
+        self._retry_scheduler: Callable[[UUID, float], None] | None = None
+
+    def set_retry_scheduler(
+        self, scheduler: Callable[[UUID, float], None] | None
+    ) -> None:
+        """注入「排下一次尝试」的回调（应用层在队列构造完成后调用）。"""
+
+        self._retry_scheduler = scheduler
 
     def run(self, run_id: UUID | str) -> dict[str, Any]:
         run_uuid = UUID(str(run_id))
@@ -230,8 +381,8 @@ class RuntimeWorker:
                         )
                     return self._finish(run_uuid, result, timeline=timeline)
                 except Exception as exc:  # noqa: BLE001 - worker must persist a stable failure
-                    return self._fail(
-                        run_uuid, type(exc).__name__, str(exc), timeline=timeline
+                    return self._fail_from_exception(
+                        run_uuid, exc, stage="agent_graph", timeline=timeline
                     )
         finally:
             set_worker_active(-1.0)
@@ -282,7 +433,9 @@ class RuntimeWorker:
                 self._record_trace(job_id, run_uuid, result)
                 return self._finish(run_uuid, result, timeline=timeline)
             except Exception as exc:  # noqa: BLE001 - persist a stable worker failure
-                return self._fail(run_uuid, type(exc).__name__, str(exc), timeline=timeline)
+                return self._fail_from_exception(
+                    run_uuid, exc, stage="resume", timeline=timeline
+                )
 
     def _workspace_of(self, job_id: UUID) -> UUID | None:
         with self._sessions() as session:
@@ -297,6 +450,330 @@ class RuntimeWorker:
         elif mode in {"image", "video"}:
             self._publish_perception_result(job_id, run_id, mode)
 
+    def _publish_speech_evidence(
+        self,
+        *,
+        job_id: UUID,
+        run_id: UUID,
+        workspace_id: UUID,
+        asset_id: UUID,
+        raw: bytes,
+        asset_mime: str,
+    ) -> int:
+        """把素材里的语音转成证据。
+
+        链路：抽出 16k 单声道音轨（ffmpeg）→ 能量 VAD 分段 → ASR 转写 → 逐段写证据。
+        未装配 ASR、素材没有音轨、或 VAD 判定为静音时返回 0——
+        宁可少一条证据，也不伪造转写结果。
+        """
+
+        if self._asr is None:
+            return 0
+
+        self._assert_egress_allowed(
+            workspace_id=workspace_id, detail="课堂语音转写", model=self._asr
+        )
+
+        suffix = "." + (asset_mime.split("/", 1)[-1].split(";", 1)[0] or "mp4")
+        with tempfile.TemporaryDirectory(prefix="ecclass-asr-") as workspace:
+            source = Path(workspace) / f"source{suffix}"
+            source.write_bytes(raw)
+
+            probe = SafeMediaProbe().inspect(source)
+            if not probe.audio_streams:
+                return 0
+
+            extracted = AudioExtractor(output_root=Path(workspace) / "audio").extract(
+                source, probe=probe, asset_id=str(asset_id)
+            )
+            if extracted is None:
+                return 0
+
+            chunks = EnergyVadChunker(output_root=Path(workspace) / "chunks").chunk(extracted)
+            if not chunks:
+                return 0
+
+            document = AsrPipeline(self._asr).transcribe(chunks, language="zh")
+
+        segments = [segment for segment in document.segments if segment.text.strip()]
+        if not segments:
+            return 0
+
+        written = 0
+        with self._sessions() as session, session.begin():
+            existing = set(
+                session.scalars(
+                    select(EvidenceItem.evidence_id).where(EvidenceItem.job_id == job_id)
+                ).all()
+            )
+            for index, segment in enumerate(segments, start=1):
+                evidence_id = f"ASR-{index:03d}"
+                if evidence_id in existing:
+                    continue
+                session.add(
+                    EvidenceItem(
+                        job_id=job_id,
+                        evidence_id=evidence_id,
+                        # 时间范围让人能回到原音轨核对，而不是只看一句话。
+                        source_ref=(
+                            f"语音 {segment.start_ms / 1000:.1f}s–{segment.end_ms / 1000:.1f}s"
+                        ),
+                        fact=segment.text.strip(),
+                        limitations=["仅依据语音内容转写；不含说话人身份与情绪判断"],
+                        source_type="asr_transcript",
+                        timestamp_start_sec=segment.start_ms / 1000,
+                        timestamp_end_sec=segment.end_ms / 1000,
+                        schema_version="transcript.v1",
+                    )
+                )
+                written += 1
+
+        if written:
+            self._events.append(
+                job_id=job_id,
+                run_id=run_id,
+                event_type="job.speech.transcribed",
+                stage="observe_speech",
+                progress=55,
+                message=f"语音转写完成，新增 {written} 条语音证据",
+                payload={"segment_count": written, "language": document.language},
+            )
+        return written
+
+    def _assert_egress_allowed(
+        self, *, workspace_id: UUID, detail: str, model: Any = None
+    ) -> None:
+        """按**生效的**出境策略校验这次模型调用是否允许外发。
+
+        ``resolve_egress_policy`` 给的是三层解析后的结果（工作区显式配置 >
+        部署默认环境变量 > local_only），因此这里与适配器内部那道兜底读到的
+        是同一个值——两层不会各按各的策略判断。
+
+        适配器内部那道兜底仍然保留：它负责挡住绕过 worker 的调用方。
+        本地模型直接返回，不产生额外开销。
+
+        ``model`` 省略时按视觉链路处理；语音链路会显式传入 ASR 模型。
+        """
+
+        # 视觉模型现在按工作区解析，因此预检也必须用解析后的那一个：
+        # 用 ``self._vision``（celery 模式下是 None、inline 模式下是启动时的旧值）
+        # 会得到一个与实际调用对象不符的判断。
+        target = self._vision_for(workspace_id) if model is None else model
+        # 明确声明自己跑在回环地址上的模型（例如本机 FunASR）不产生数据出境。
+        if getattr(target, "is_local_endpoint", False):
+            return
+        provider = str(getattr(target, "provider", "unknown"))
+        if not is_external_provider(provider):
+            return
+        with self._sessions() as session:
+            policy = resolve_egress_policy(session, workspace_id)
+        guard_external_call(MEDIA_CHANNEL, policy=policy, provider=provider, detail=detail)
+
+    @staticmethod
+    def _sample_frames(
+        *, raw: bytes, asset_mime: str, asset_id: UUID
+    ) -> tuple[list[Any], _InMemoryFrameSink, int]:
+        """抽出可复用的视频帧。
+
+        返回 ``(帧列表, 帧数据 sink, 主帧索引)``；图片素材返回空列表。
+        视觉观察与 OCR 共用同一批帧，避免为同一段视频解码两次。
+
+        帧数按视频时长自适应（见 _adaptive_frame_count），并把实际策略
+        写进日志——采样密度是证据可信度的一部分，论文与复核都要能查。
+        """
+
+        if not asset_mime.startswith("video/"):
+            return [], _InMemoryFrameSink(), 0
+
+        suffix = "." + (asset_mime.split("/", 1)[-1].split(";", 1)[0] or "mp4")
+        with tempfile.TemporaryDirectory(prefix="ecclass-frames-") as workspace:
+            source = Path(workspace) / f"source{suffix}"
+            source.write_bytes(raw)
+
+            probe = SafeMediaProbe().inspect(source)
+            sample_count = _adaptive_frame_count(probe.duration_ms / 1000.0)
+            emit_event(
+                "video.frames.sampled",
+                fields={
+                    "duration_seconds": round(probe.duration_ms / 1000.0, 1),
+                    "frame_count": sample_count,
+                    "policy": "uniform",
+                },
+            )
+            sink = _InMemoryFrameSink()
+            sampler = ReproducibleFrameSampler(sink=sink)
+            frames = sampler.sample(
+                source,
+                probe=probe,
+                asset_id=str(asset_id),
+                camera_id="source",
+                policy=SamplingPolicy(mode="uniform", sample_count=sample_count),
+            )
+            if not frames:
+                raise ValueError("视频没有抽到任何可观察的帧")
+            # 主帧取中间一帧： OCR 与结构化输入需要一个代表帧，中点最不易误导。
+            return list(frames), sink, len(frames) // 2
+
+    @staticmethod
+    def _source_frames(
+        *, raw: bytes, asset_mime: str, asset_id: UUID
+    ) -> tuple[list[str], int]:
+        """把上传素材变成视觉模型能接受的图片引用。
+
+        视觉模型只接受图片（http(s) URL、本地路径或 base64）。图片直接转 data
+        URI；**视频必须先抽帧**——把 ``data:video/mp4;base64,...`` 交给
+        transformers 的图片处理器会被直接拒绝，任务会带着一个看不出原因的
+        ``ValueError`` 失败。
+
+        返回 ``(图片引用列表, 用于代表本次观察的时间戳毫秒)``。
+        抽帧复用 packages/media_pipeline 的采样器；ffmpeg 缺失时会抛出带有
+        修复指引的 ``MediaToolUnavailableError``。
+        """
+
+        if not asset_mime.startswith("video/"):
+            return [_data_uri(asset_mime, raw)], 0
+
+        frames, sink, primary_index = RuntimeWorker._sample_frames(
+            raw=raw, asset_mime=asset_mime, asset_id=asset_id
+        )
+        refs = [_data_uri("image/png", sink.frames[frame.object_ref]) for frame in frames]
+        return refs, frames[primary_index].local_timestamp_ms
+
+    def _publish_text_evidence(
+        self,
+        *,
+        job_id: UUID,
+        run_id: UUID,
+        frames: list[Any],
+        sink: _InMemoryFrameSink,
+    ) -> int:
+        """对抽出的帧做 OCR，把画面里的文字（板书、投影）变成证据。
+
+        OCR 是纯本地的 onnx 推理，不产生数据出境。识别不到文字时返回 0，
+        不写入空证据。
+        """
+
+        if not frames or self._ocr is None:
+            return 0
+
+        # OCR 适配器按**文件路径**解析图片（不认内存里的 key），
+        # 因此先把帧写成 PNG，再让管线识别；临时目录用完即删。
+        with tempfile.TemporaryDirectory(prefix="ecclass-ocr-") as workspace:
+            root = Path(workspace)
+            on_disk = []
+            for index, frame in enumerate(frames):
+                target = root / f"frame-{index:03d}.png"
+                target.write_bytes(sink.frames[frame.object_ref])
+                on_disk.append(frame.model_copy(update={"object_ref": str(target)}))
+
+            pipeline = OcrPipeline(
+                self._ocr,
+                confidence_threshold=OCR_CONFIDENCE_THRESHOLD,
+                threshold_selection_note=OCR_THRESHOLD_NOTE,
+            )
+            batch = pipeline.recognize(on_disk)
+            # OcrEvidenceItem 用 raw_text 承载识别原文；filtered_text 只有在
+            # 达到置信度阈值时才有值，因此这里按 raw_text 判断是否有内容。
+            # 同一段板书会在多帧里反复出现，按文字去重，避免证据被同一句话刷屏。
+            seen_text: set[str] = set()
+            items = []
+            for item in batch.items:
+                text = item.raw_text.strip()
+                if not text or text in seen_text:
+                    continue
+                seen_text.add(text)
+                items.append(item)
+
+        if not items:
+            return 0
+
+        written = 0
+        with self._sessions() as session, session.begin():
+            existing = set(
+                session.scalars(
+                    select(EvidenceItem.evidence_id).where(EvidenceItem.job_id == job_id)
+                ).all()
+            )
+            for index, item in enumerate(items, start=1):
+                evidence_id = f"OCR-{index:03d}"
+                if evidence_id in existing:
+                    continue
+                seconds = item.global_timestamp_ms / 1000
+                session.add(
+                    EvidenceItem(
+                        job_id=job_id,
+                        evidence_id=evidence_id,
+                        source_ref=f"画面文字 · {seconds:.1f}s",
+                        fact=item.raw_text.strip(),
+                        limitations=["仅识别画面中的可见文字；不解释含义、不做身份归属"],
+                        source_type="ocr_text",
+                        confidence=float(item.confidence),
+                        timestamp_start_sec=seconds,
+                        timestamp_end_sec=seconds,
+                        schema_version="ocr-frame-text.v1",
+                    )
+                )
+                written += 1
+
+        if written:
+            self._events.append(
+                job_id=job_id,
+                run_id=run_id,
+                event_type="job.frames.recognized",
+                stage="recognize_text",
+                progress=58,
+                message=f"画面文字识别完成，新增 {written} 条文字证据",
+                payload={"item_count": written, "frame_count": len(frames)},
+            )
+        return written
+
+    def _run_optional_stage(
+        self,
+        *,
+        job_id: UUID,
+        run_id: UUID | None,
+        event_type: str,
+        stage: str,
+        progress: int,
+        label: str,
+        action: Callable[[], Any],
+    ) -> None:
+        """执行可选的增强步骤（语音转写、画面文字识别）。
+
+        这两步失败不该让整段素材白跑：ASR 服务可能还在加载（返回 503）、
+        OCR 依赖可能缺失。失败时记录一条事件后继续。
+
+        唯一的例外是**出境策略被违反**——那是硬约束，必须照常抛出，
+        不能被降级成「跳过」。
+        """
+
+        try:
+            action()
+        except EgressDenied:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            self._events.append(
+                job_id=job_id,
+                run_id=run_id,
+                event_type=event_type,
+                stage=stage,
+                progress=progress,
+                message=f"{label}跳过（{type(exc).__name__}），本次不产出该项证据",
+                payload={"reason": str(exc)[:200]},
+            )
+
+    def _vision_for(self, workspace_id: UUID) -> VisionModel | None:
+        """该工作区本次运行应当使用的视觉模型。
+
+        解析失败（例如目录里没有所选模型）时返回 ``None`` 而不是抛异常：
+        感知链路本来就有「没有模型就不产证据」的既有语义，让这里失败得更晚
+        只会把问题伪装成「模型输出不可用」，反而更难排查。
+        """
+
+        if self._vision_resolver is not None:
+            return self._vision_resolver(workspace_id)
+        return self._vision
+
     def _publish_perception_result(self, job_id: UUID, run_id: UUID, mode: str) -> None:
         """Observe the uploaded media with the vision model, then publish evidence.
 
@@ -306,7 +783,7 @@ class RuntimeWorker:
         nothing rather than inventing observations.
         """
 
-        if self._vision is None or self._storage is None:
+        if self._storage is None:
             return
         with self._sessions() as session:
             job = session.get(AnalysisJob, job_id)
@@ -329,41 +806,153 @@ class RuntimeWorker:
                 request_meta.get("title") or request_json.get("goal") or "课堂分析"
             )
 
-        raw = self._storage.read_asset(workspace_id=workspace_id, asset_id=asset_id)
-        data_url = f"data:{asset_mime};base64,{base64.b64encode(raw).decode('ascii')}"
-        started = perf_counter()
-        observed = self._vision.observe(
-            VisionRequest(
-                image_refs=[data_url],
-                instruction=PERCEPTION_INSTRUCTION,
-                context=InvocationContext(
-                    prompt_version="perception.v0.1",
-                    config_version="worker.v0.1",
-                    timeout_seconds=180.0,
-                    max_output_tokens=1024,
-                ),
-            )
+        vision_model = self._vision_for(workspace_id)
+        if vision_model is None:
+            return
+
+        # 该工作区的出境策略只读一次，供上面的预检与下面的适配器作用域共用。
+        with self._sessions() as session:
+            workspace_egress_policy = resolve_egress_policy(session, workspace_id)
+        self._assert_egress_allowed(
+            workspace_id=workspace_id, detail="课堂影像观察", model=vision_model
         )
-        record_model_call(observed.metadata.provider, observed.metadata.model)
-        observation = observed.parsed.observation
-        regions = list(observed.parsed.regions)
 
-        with self._sessions() as session, session.begin():
-            session.add(
-                Observation(
-                    job_id=job_id,
-                    asset_id=asset_id,
-                    timestamp_ms=0,
-                    payload_json=observation.model_dump(mode="json"),
-                    schema_version="classroom-observation.v1",
-                )
+        raw = self._storage.read_asset(workspace_id=workspace_id, asset_id=asset_id)
+        # 先处理语音：视频的音轨里的教师讲授往往比单帧画面更直接。
+        # 图片没有音轨，这一步会在内部自动跳过并返回 0。
+        #
+        # 语音是**增强项**：ASR 服务没起来（例如模型还在加载、返回 503）时必须
+        # 跳过它继续分析，而不是让整段素材白跑。唯一例外是出境策略被违反——
+        # 那是硬约束，必须直接抛出。
+        self._run_optional_stage(
+            job_id=job_id,
+            run_id=run_id,
+            event_type="job.speech.skipped",
+            stage="observe_speech",
+            progress=52,
+            label="语音转写",
+            action=lambda: self._publish_speech_evidence(
+                job_id=job_id,
+                run_id=run_id,
+                workspace_id=workspace_id,
+                asset_id=asset_id,
+                raw=raw,
+                asset_mime=asset_mime,
+            ),
+        )
+        # 抽帧一次，视觉观察与 OCR 共用，避免同一段视频解码两遍。
+        video_frames, frame_sink, _primary_index = self._sample_frames(
+            raw=raw, asset_mime=asset_mime, asset_id=asset_id
+        )
+        if video_frames:
+            frame_refs = [
+                _data_uri("image/png", frame_sink.frames[frame.object_ref])
+                for frame in video_frames
+            ]
+            # 帧列表与时间点列表一一对应，观察阶段据此给每条证据定位。
+            frame_seconds_list = [
+                frame.local_timestamp_ms / 1000.0 for frame in video_frames
+            ]
+        else:
+            frame_refs = [_data_uri(asset_mime, raw)]
+            frame_seconds_list = [0.0]
+
+        # 画面文字（板书、投影）先落地为证据，再交给视觉模型做行为观察。
+        # 与语音同理：OCR 也是增强项，失败时跳过而不是中断整个分析。
+        self._run_optional_stage(
+            job_id=job_id,
+            run_id=run_id,
+            event_type="job.text.skipped",
+            stage="recognize_text",
+            progress=58,
+            label="画面文字识别",
+            action=lambda: self._publish_text_evidence(
+                job_id=job_id, run_id=run_id, frames=video_frames, sink=frame_sink
+            ),
+        )
+
+        started = perf_counter()
+        # 每一帧独立观察，并记住它自己的时间点——证据的可定位性全靠这里。
+        # 帧与观察一一对应；某帧失败只丢那一帧，不让整段素材白跑。
+        observed: list[tuple[Any, float]] = []  # (StructuredVisionOutput, seconds)
+        model_name = "unknown"
+        skipped_frames = 0
+        # 记下每一帧的真实失败原因。上层日志会把异常脱敏成类名，
+        # 排查时等于没有信息——而「模型输出不可用」与「模型根本没跑起来」
+        # 是完全不同的两件事，必须能分辨。
+        frame_failures: list[str] = []
+        # 把工作区策略带进适配器内部的兜底校验。
+        #
+        # 上面 `_assert_egress_allowed` 已经按工作区策略放行过一次，但适配器内部
+        # 还有一道基于**环境变量**的兜底。两者不一致时会出现「工作区明明允许，
+        # 调用却被兜底拦下」——表现为一次莫名其妙的 EGRESS_DENIED。这里把同一份
+        # 策略带进作用域，让两层用同一个判断依据。
+        with egress_policy_scope(workspace_egress_policy):
+            for frame_ref, frame_seconds in zip(frame_refs, frame_seconds_list):
+                try:
+                    result = vision_model.observe(
+                        VisionRequest(
+                            image_refs=[frame_ref],
+                            instruction=PERCEPTION_INSTRUCTION,
+                            context=InvocationContext(
+                                prompt_version=PROMPT_VERSION,
+                                config_version="worker.v0.2",
+                                timeout_seconds=180.0,
+                                max_output_tokens=1024,
+                            ),
+                        )
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    # 小模型偶发输出非 JSON。单帧失败不该让整段素材白跑——
+                    # 跳过这一帧，用其余帧继续；全部帧都失败时下面会明确报错。
+                    skipped_frames += 1
+                    frame_failures.append(f"{type(exc).__name__}: {exc}")
+                    continue
+                record_model_call(result.metadata.provider, result.metadata.model)
+                model_name = result.metadata.model
+                observed.append((result.parsed, frame_seconds))
+
+        if not observed:
+            detail = "；".join(frame_failures[:3]) or "未记录到具体原因"
+            raise ValueError(
+                f"{len(frame_refs)} 帧的视觉观察全部失败，无法产出画面证据（{detail}）"
+            )
+        if skipped_frames:
+            self._events.append(
+                job_id=job_id,
+                run_id=run_id,
+                event_type="job.frames.skipped",
+                stage="observe_media",
+                progress=50,
+                message=f"{skipped_frames} 帧观察失败已跳过，使用其余 {len(observed)} 帧",
+                payload={
+                    "skipped": skipped_frames,
+                    "used": len(observed),
+                    "reasons": frame_failures[:3],
+                },
             )
 
+        # 每帧的观察都落库：时间轴上任何一点都可回溯当时看到了什么。
+        # 旧行为只落「看得最全」的一帧，其余帧的观察直接丢弃——证据于是
+        # 无法与视频位置对应。
+        with self._sessions() as session, session.begin():
+            for parsed, frame_seconds in observed:
+                session.add(
+                    Observation(
+                        job_id=job_id,
+                        asset_id=asset_id,
+                        timestamp_ms=int(frame_seconds * 1000),
+                        payload_json=parsed.observation.model_dump(mode="json"),
+                        schema_version="classroom-observation.v1",
+                    )
+                )
+
+        regions = [region for parsed, _ in observed for region in parsed.regions]
         payload = _perception_payload(
             mode=mode,
             course_name=course_name,
             asset_name=f"{job_id}.{asset_mime.split('/')[-1]}",
-            observation=observation,
+            observations=[(parsed.observation, seconds) for parsed, seconds in observed],
             regions=regions,
         )
         engine_result = EvidenceEngineService().analyze_payload(payload)
@@ -391,6 +980,10 @@ class RuntimeWorker:
             )
             for item in engine_result["evidence"]:
                 if item["evidence_id"] not in existing:
+                    # 置信度缺失必须保持 None。写成 `or 0` 会把「模型没给」
+                    # 变成「模型确信度为 0」——界面上显示「置信度 0%」，
+                    # 那是替模型编了一个它从未表达过的判断。
+                    raw_confidence = item.get("confidence")
                     session.add(
                         EvidenceItem(
                             job_id=job_id,
@@ -398,6 +991,24 @@ class RuntimeWorker:
                             source_ref=item["source_ref"],
                             fact=item["fact"],
                             limitations=item.get("limitations", []),
+                            source_type=str(item.get("source_type") or "observation"),
+                            confidence=(
+                                float(raw_confidence) if raw_confidence is not None else None
+                            ),
+                            timestamp_start_sec=item.get("timestamp_start_sec"),
+                            timestamp_end_sec=item.get("timestamp_end_sec"),
+                            # 溯源字段随证据一并落库，校验门与界面据此把结论
+                            # 精确定位回某一帧，而不是只凭一句文本。
+                            timestamp_ms=item.get("timestamp_ms"),
+                            camera_id=item.get("camera_id"),
+                            region_id=item.get("region_id"),
+                            label=item.get("label"),
+                            visible_person_count=item.get("visible_person_count"),
+                            sampling_policy_version=item.get("sampling_policy_version"),
+                            observation_policy_version=item.get("observation_policy_version"),
+                            model_revision=item.get("model_revision"),
+                            content_hash=item.get("content_hash"),
+                            schema_version=str(item.get("schema_version") or "contracts.v0.1"),
                         )
                     )
         self._events.append(
@@ -410,7 +1021,13 @@ class RuntimeWorker:
             payload={
                 "artifact_kinds": sorted(contents),
                 "evidence_count": len(engine_result["evidence"]),
-                "model": observed.metadata.model,
+                "observed_frames": len(observed),
+                "timed_evidence_count": sum(
+                    1
+                    for item in engine_result["evidence"]
+                    if item.get("timestamp_start_sec") is not None
+                ),
+                "model": model_name,
                 "latency_ms": round((perf_counter() - started) * 1000.0, 1),
             },
         )
@@ -456,6 +1073,8 @@ class RuntimeWorker:
             )
             for item in result["evidence"]:
                 if item["evidence_id"] not in existing:
+                    # 同 _publish_perception_result：置信度缺失保持 None，不写成 0。
+                    raw_confidence = item.get("confidence")
                     session.add(
                         EvidenceItem(
                             job_id=job_id,
@@ -463,6 +1082,24 @@ class RuntimeWorker:
                             source_ref=item["source_ref"],
                             fact=item["fact"],
                             limitations=item.get("limitations", []),
+                            source_type=str(item.get("source_type") or "observation"),
+                            confidence=(
+                                float(raw_confidence) if raw_confidence is not None else None
+                            ),
+                            timestamp_start_sec=item.get("timestamp_start_sec"),
+                            timestamp_end_sec=item.get("timestamp_end_sec"),
+                            # 溯源字段随证据一并落库，校验门与界面据此把结论
+                            # 精确定位回某一帧，而不是只凭一句文本。
+                            timestamp_ms=item.get("timestamp_ms"),
+                            camera_id=item.get("camera_id"),
+                            region_id=item.get("region_id"),
+                            label=item.get("label"),
+                            visible_person_count=item.get("visible_person_count"),
+                            sampling_policy_version=item.get("sampling_policy_version"),
+                            observation_policy_version=item.get("observation_policy_version"),
+                            model_revision=item.get("model_revision"),
+                            content_hash=item.get("content_hash"),
+                            schema_version=str(item.get("schema_version") or "contracts.v0.1"),
                         )
                     )
         self._events.append(
@@ -511,7 +1148,10 @@ class RuntimeWorker:
                 network_allowed=False,
                 max_model_calls=8,
             ),
-            retry_budget=RetryBudget(remaining_tool_retries=2, remaining_model_retries=1),
+            retry_budget=RetryBudget(
+                remaining_tool_retries=self._tool_retries,
+                remaining_model_retries=self._model_retries,
+            ),
         )
 
     def _context(self, job_id: UUID, request: dict[str, Any]) -> dict[str, Any]:
@@ -693,10 +1333,24 @@ class RuntimeWorker:
                 event_type = "job.needs_review"
             else:
                 run.status = "ERRORED"
+                run.active_slot = None
+                terminal_verdict = spec_verdict(
+                    state.final_status or "AGENT_RUN_FAILED",
+                    reason="graph reached a terminal failure state",
+                )
+                run.failure_code = terminal_verdict.code
+                run.failure_category = terminal_verdict.category
+                run.failure_retryable = terminal_verdict.retryable
+                run.failure_stage = state.current_node
                 job.status = "FAILED"
                 job.progress = 100
-                job.error_code = state.final_status or "AGENT_RUN_FAILED"
+                job.error_code = terminal_verdict.code
                 job.error_message = "Agent run ended without a publishable result"
+                job.error_category = terminal_verdict.category
+                job.error_retryable = terminal_verdict.retryable
+                job.error_action = terminal_verdict.user_action
+                job.error_hint = terminal_verdict.hint
+                job.failed_stage = state.current_node
                 event_type = "job.failed"
             run.active_slot = None
             result = {"run_id": str(run.id), "status": run.status, "job_status": job.status}
@@ -714,6 +1368,10 @@ class RuntimeWorker:
             stage=event_stage,
             progress=job_progress,
             message=f"Run finished with {job_status}",
+            # 带上终态本身：客户端的 SSE 处理器据此直接收敛状态，不必在收到
+            # 结束事件后再补一次 GET /jobs/{id}——那会让每个任务结尾都多出
+            # 一串几乎重复的请求日志。
+            payload={"job_status": job_status, "status": job_status},
         )
         if review_job_id is not None:
             SqlReviewService(self._sessions).create(
@@ -726,8 +1384,23 @@ class RuntimeWorker:
         return result
 
     def _fail(
-        self, run_id: UUID, code: str, message: str, *, timeline: StageTimeline | None = None
+        self,
+        run_id: UUID,
+        code: str,
+        message: str,
+        *,
+        timeline: StageTimeline | None = None,
+        stage: str | None = None,
+        verdict: ReliabilityVerdict | None = None,
     ) -> dict[str, Any]:
+        """把一个失败落库。
+
+        ``verdict`` 来自 :mod:`packages.observability.reliability` 的失败目录，带上
+        类别、可重试性与**界面应当显示的动作**。缺省时按错误码反查目录，因此即
+        使调用方只给了一个代码，界面也能拿到可渲染的处置方式，而不是自己去猜。
+        """
+
+        resolved = verdict or spec_verdict(code)
         with self._sessions() as session, session.begin():
             run = session.get(AgentRun, run_id)
             if run is None:
@@ -735,22 +1408,208 @@ class RuntimeWorker:
             job = session.get(AnalysisJob, run.job_id)
             run.status = "ERRORED"
             run.active_slot = None
+            # 失败结论随这次尝试一起留档：即使后面又重试，这一行也能回答
+            # 「第 N 次为什么失败」。
+            run.failure_code = resolved.code
+            run.failure_category = resolved.category
+            run.failure_retryable = resolved.retryable
+            run.failure_stage = stage
             if job is not None and job.status != "CANCELLED":
                 job.status = "FAILED"
                 job.progress = 100
-                job.error_code = code
+                job.error_code = resolved.code
                 job.error_message = message[:1_000]
+                job.error_category = resolved.category
+                job.error_retryable = resolved.retryable
+                job.error_action = resolved.user_action
+                job.error_hint = resolved.hint
+                job.failed_stage = stage
             job_id = job.id if job is not None else None
         if job_id is not None:
             self._events.append(
                 job_id=job_id,
                 run_id=run_id,
                 event_type="job.failed",
-                stage="worker",
+                stage=stage or "worker",
                 progress=100,
                 message="Worker failed; see job error fields",
-                payload={"code": code},
+                payload={
+                    "code": resolved.code,
+                    "category": resolved.category,
+                    "retryable": resolved.retryable,
+                    "resolution": resolved.resolution,
+                    "user_action": resolved.user_action,
+                    "stage": stage,
+                },
             )
-        emit_event("agent.run.failed", code=code)
+        emit_event("agent.run.failed", code=resolved.code, category=resolved.category)
         self._finalize_observability("ERRORED", timeline)
-        return {"run_id": str(run_id), "status": "ERRORED", "error_code": code}
+        return {
+            "run_id": str(run_id),
+            "status": "ERRORED",
+            "error_code": resolved.code,
+            "error_action": resolved.user_action,
+            "error_retryable": resolved.retryable,
+        }
+
+    def _fail_from_exception(
+        self,
+        run_id: UUID,
+        exc: BaseException,
+        *,
+        stage: str,
+        timeline: StageTimeline | None = None,
+    ) -> dict[str, Any]:
+        """异常出口：统一在这里分类，必要时排下一次尝试。
+
+        分类结果决定下一步：可重试且还有额度 → 自动排下一次尝试；否则落 FAILED
+        等人工处理。过去这里用 ``type(exc).__name__`` 当错误码，于是
+        ``OperationalError`` 这种 Python 类名进了用户可见字段，界面无从判断该做什么。
+        """
+
+        verdict = classify_infrastructure_error(exc)
+        detail = str(exc) or type(exc).__name__
+        logger.warning(
+            "worker run %s failed at %s: %s (%s / %s)",
+            run_id,
+            stage,
+            detail,
+            verdict.code,
+            verdict.user_action,
+        )
+        if self._should_retry(verdict):
+            scheduled = self._schedule_retry(
+                run_id, verdict, detail=detail, stage=stage, timeline=timeline
+            )
+            if scheduled is not None:
+                return scheduled
+        return self._fail(
+            run_id,
+            verdict.code,
+            detail,
+            timeline=timeline,
+            stage=stage,
+            verdict=verdict,
+        )
+
+    def _should_retry(self, verdict: ReliabilityVerdict) -> bool:
+        """能否自动重试：失败本身可重试，且确实存在能把新尝试跑起来的队列。
+
+        额度是否用尽由 :meth:`_schedule_retry` 在同一事务内判断——那里读得到
+        当前尝试次数，避免这里先查一次、排程时再查一次造成竞态。
+        """
+
+        if not verdict.retryable:
+            return False
+        # 没有队列就没有东西能把新尝试跑起来，硬留在 QUEUED 只会卡住任务。
+        return self._retry_scheduler is not None
+
+    def _schedule_retry(
+        self,
+        run_id: UUID,
+        verdict: ReliabilityVerdict,
+        *,
+        detail: str,
+        stage: str,
+        timeline: StageTimeline | None,
+    ) -> dict[str, Any] | None:
+        """把当前尝试归档，并排下一次尝试。返回 None 表示额度已用尽、应落 FAILED。"""
+
+        with self._sessions() as session, session.begin():
+            run = session.get(AgentRun, run_id)
+            if run is None:
+                return None
+            job = session.get(AnalysisJob, run.job_id)
+            current_attempt = int(run.attempt or 1)
+            if current_attempt >= self._max_attempts:
+                return None
+            if job is not None and job.status == "CANCELLED":
+                return None
+
+            # 当前尝试归档：状态与失败结论都留在这一行上，供审计查看。
+            run.status = "ERRORED"
+            run.active_slot = None
+            run.failure_code = verdict.code
+            run.failure_category = verdict.category
+            run.failure_retryable = verdict.retryable
+            run.failure_stage = stage
+
+            next_attempt = current_attempt + 1
+            next_run = AgentRun(
+                id=uuid4(),
+                job_id=run.job_id,
+                graph_version=run.graph_version,
+                status="INITIALIZING",
+                budget_json={},
+                active_slot="active",
+                attempt=next_attempt,
+            )
+            session.add(next_run)
+            session.flush()
+
+            job_id = job.id if job is not None else None
+            next_run_id = next_run.id
+            if job is not None:
+                # 任务回到排队态：清掉失败展示字段，否则界面会一边说「排队中」
+                # 一边显示上一条错误和它的处置按钮。失败已由旧 run 与事件留档。
+                job.status = "QUEUED"
+                job.progress = 0
+                job.attempt = next_attempt
+                job.error_code = None
+                job.error_message = None
+                job.error_category = None
+                job.error_retryable = None
+                job.error_action = None
+                job.error_hint = None
+                job.failed_stage = None
+
+        delay = self._backoff_seconds(next_attempt)
+        if job_id is not None:
+            self._events.append(
+                job_id=job_id,
+                run_id=run_id,
+                event_type="agent.run.retry_scheduled",
+                stage=stage,
+                progress=0,
+                message=f"Retrying after {delay:.1f}s (attempt {next_attempt})",
+                payload={
+                    "code": verdict.code,
+                    "category": verdict.category,
+                    "attempt": next_attempt,
+                    "max_attempts": self._max_attempts,
+                    "delay_seconds": delay,
+                    "next_run_id": str(next_run_id),
+                },
+            )
+        emit_event(
+            "agent.run.retry_scheduled",
+            code=verdict.code,
+            attempt=next_attempt,
+            delay_seconds=delay,
+        )
+        assert self._retry_scheduler is not None
+        self._retry_scheduler(next_run_id, delay)
+        logger.info(
+            "worker rescheduled run %s as %s (attempt %d/%d, in %.1fs, %s)",
+            run_id,
+            next_run_id,
+            next_attempt,
+            self._max_attempts,
+            delay,
+            verdict.code,
+        )
+        self._finalize_observability("RETRYING", timeline)
+        return {
+            "run_id": str(run_id),
+            "status": "RETRYING",
+            "error_code": verdict.code,
+            "attempt": next_attempt,
+            "next_run_id": str(next_run_id),
+            "delay_seconds": delay,
+        }
+
+    def _backoff_seconds(self, attempt: int) -> float:
+        """指数退避，用 retry_max_delay 封顶。"""
+
+        delay = self._retry_base_delay * (2 ** max(0, attempt - 2))
+        return min(delay, self._retry_max_delay)

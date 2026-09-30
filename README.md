@@ -33,6 +33,15 @@ executable Agent graph, public API, and the phase-9 original Web product foundat
 - Deterministic layer: phase 2 is implemented. Pure validation, metrics, sourced scoring,
   evidence IDs, result construction, presentation-only renderers, a reusable service, and the
   CLI own validation, metrics, evidence, hashes, and artifact consistency.
+- Security layer (phase 13): every write endpoint is authorized per workspace **and** per role;
+  the last Owner cannot be demoted or removed; untrusted media is checked by content (magic
+  bytes) rather than extension, with size/duration/resolution caps and `shell=False` tool
+  invocation; report HTML escapes every user-controlled field; a three-level model egress
+  switch is enforced at the call site (not just stored); and deleting a job writes an audit
+  record that deliberately survives the purge it describes.
+- Perception layer note: image and video inputs both reach the vision model as **images** —
+  video is sampled into frames through the phase-5 pipeline. ASR is implemented and tested but
+  not yet wired into the agent flow.
 
 ## Phase-3 infrastructure
 
@@ -207,6 +216,38 @@ regression gate. Phase-12 makes the system operable and predictable:
 - The offline performance baseline is in `evals/reports/benchmark-v0.12.0.md`. Model-dependent
   stages are reported as unknown, never as fabricated latency. See `docs/stage-12-acceptance.md`
   and `docs/observability.md`.
+
+## Phase-13 security, privacy and multi-tenancy
+
+- **RBAC**: `packages/persistence/roles.py` defines Owner / Analyst / Reviewer / Viewer and the
+  permission matrix (undefined permissions are denied). `require_permission()` gates every write
+  endpoint — job create/start/cancel/retry/rerun, both upload steps, review decision, feedback,
+  knowledge document, conversations, workspace members and workspace policy.
+  `GET/POST/PATCH/DELETE /api/v1/workspace/members` manages membership for Owners only, and the
+  last Owner cannot be demoted or removed (`409 LAST_OWNER`).
+- **Tenant isolation is proven, not asserted**: `tests/unit/api/test_stage13_rbac.py` runs an
+  A/B-workspace matrix — cross-tenant `X-Workspace-ID` spoofing, foreign job ids by id, and the
+  four roles against the write endpoints.
+- **File safety**: MIME allow-list plus magic-byte sniffing (a renamed executable is rejected),
+  size and SHA-256 verification, 15-minute upload tickets, `validate_object_key()` traversal
+  defence in the store layer, `shell=False` tool invocation, and `html.escape()` on every
+  user-controlled report field — see `tests/unit/security/test_stage13_file_safety.py`.
+- **Model egress switch**: three levels (`local_only`, `text_external_allowed`,
+  `media_external_allowed`) resolved in three layers — explicit per-workspace setting
+  (NULL = unset, via `GET/PUT /api/v1/workspace/policy`) > deployment default
+  (`EVIDENCECLASS_EGRESS_POLICY`) > hard-coded `local_only`. The first layer that has a
+  value wins. The resolved value is **read at the call site** —
+  `RuntimeWorker._assert_egress_allowed()` for vision and `_model_answer()` for report Q&A —
+  and passed into the external adapters via a ContextVar so both guards judge by the same
+  value. Unknown providers fail closed, and an unreadable configuration falls back to
+  `local_only`.
+- **Privacy lifecycle**: `packages/persistence/retention.py` states the retention window and the
+  surfaces each category needs; `DELETE /api/v1/jobs/{job_id}` writes a `DeletionAudit` record
+  (no foreign keys, so it outlives the purge it describes), soft-deletes with a retention window,
+  and `purge_due_jobs()` clears objects and rows idempotently.
+- **Threat model**: `docs/threat-model.md` covers ten risk areas with mitigations, code locations
+  and residual risk (including the small-model hallucination limit).
+- Gate: `scripts/accept-stage-13.ps1`; summary in `docs/stage-13-acceptance.md`.
 
 ## Development setup
 

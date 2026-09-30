@@ -89,7 +89,10 @@ def test_evidence_first_answer_summary_and_unavailable_fallback(tmp_path):
     assert answer.status_code == 200
     body = answer.json()
     assert body["evidence_available"] is True
-    assert body["source"] == "deterministic/mock"
+    # 单测环境没有可用模型，回答应退回确定性模板并如实标注来源；
+    # 模型可用时这里会是 local-model/<模型名>。
+    assert body["source"] == "deterministic/fallback"
+    assert "基于当前任务的可用证据" in body["answer"]
     assert body["citations"][0]["evidence_id"] == "EV-10"
     assert body["boundary"]["job_id"] == str(job_id)
     assert body["summary_version"] == 1

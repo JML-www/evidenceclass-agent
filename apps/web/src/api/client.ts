@@ -1,14 +1,12 @@
 import { mockAnswerCitations, mockArtifacts, mockEvidence, mockJobs, mockReviewItems, mockSteps } from './mock'
-import type { AgentStep, Answer, Citation, ConversationMessage, Evidence, Job, ReviewItem } from '../types'
+import type { AgentStep, Answer, Citation, ConversationMessage, Evidence, Job, JobFailure, ReviewItem } from '../types'
 import type { CreateJobRequest, JobResponse } from './openapi.generated'
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL ?? '/api/v1'
-// 未显式配置时按构建模式兜底：开发态保留 Mock 便于纯前端调试，
-// 生产构建连真实后端（单端口托管下前端与 API 同源，走相对路径即可）。
-// 显式设置 VITE_USE_MOCK_API 时以它为准。
-const USE_MOCK = import.meta.env.VITE_USE_MOCK_API
-  ? import.meta.env.VITE_USE_MOCK_API !== 'false'
-  : import.meta.env.DEV
+// Mock 数据层只在开发态启用。这里刻意写成纯字面量表达式：生产构建下结果为
+// 常量 false，打包器据此把整条 Mock 分支连同演示数据一起剔除，交付包里不会
+// 残留演示任务名之类的字符串。开发态可用 VITE_USE_MOCK_API=false 关掉。
+const USE_MOCK = import.meta.env.DEV && import.meta.env.VITE_USE_MOCK_API !== 'false'
 const mockConversationMessages = new Map<string, ConversationMessage[]>()
 const mockConversations = new Map<string, Conversation>()
 
@@ -24,20 +22,93 @@ function authHeaders(init?: RequestInit): Headers {
   return headers
 }
 
+/** 令牌失效时广播，外壳据此把用户送回登录页。 */
+export const UNAUTHORIZED_EVENT = 'evidenceclass:unauthorized'
+
+/**
+ * 判断产物地址是不是后端自己的接口。
+ *
+ * 本地零依赖模式下没有对象存储服务，后端把上传/下载地址换成同源的 /api/v1 端点，
+ * 这类地址必须带鉴权头；MinIO 预签名地址与 data: 地址自带授权信息，绝不能加头，
+ * 否则会破坏签名校验。
+ */
+function isSameOriginUrl(url: string): boolean {
+  return url.startsWith('/') || url.startsWith(window.location.origin)
+}
+
 async function rawRequest(path: string, init?: RequestInit): Promise<Response> {
-  return fetch(`${API_BASE}${path}`, { ...init, headers: authHeaders(init) })
+  const response = await fetch(`${API_BASE}${path}`, { ...init, headers: authHeaders(init) })
+  // 401 说明本地令牌已经对不上后端（换过密钥、换过库、或工作区被删）。
+  // 这里统一清掉会话并存并广播一次：否则每个按钮都只会静默失败，
+  // 用户看到的就是"点了没反应"。
+  if (response.status === 401) {
+    window.localStorage.removeItem('evidenceclass.access_token')
+    window.localStorage.removeItem('evidenceclass.workspace_id')
+    window.dispatchEvent(new CustomEvent(UNAUTHORIZED_EVENT))
+  }
+  return response
+}
+
+/**
+ * 同一时刻对同一个 URL 的重复 GET 合并成一次真实请求。
+ *
+ * 任务进行中时，一段代码会同时触发多个视图的刷新（轮询、SSE 事件、动作后
+ * 的 invalidate），它们请求的其实是同一份数据。合并后服务端每轮只看到一个
+ * 请求，日志也就能真实反映「谁在取数」；写请求一律不合并。
+ */
+const inflightReads = new Map<string, Promise<unknown>>()
+
+function dedupeRead<T>(key: string, run: () => Promise<T>): Promise<T> {
+  const existing = inflightReads.get(key) as Promise<T> | undefined
+  if (existing) return existing
+  const pending = run().finally(() => {
+    // 只有仍指向自己时才删除：否则并发中的新请求会被后完成的旧请求清掉。
+    if (inflightReads.get(key) === pending) inflightReads.delete(key)
+  })
+  inflightReads.set(key, pending)
+  return pending
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await rawRequest(path, init)
-  if (!response.ok) throw new Error(`请求失败（${response.status}）`)
+  const method = (init?.method ?? 'GET').toUpperCase()
+  const send = () => rawRequest(path, init)
+  // 只对读接口去重。按路径 + 工作区分桶：换了工作空间必须各取各的。
+  const response =
+    method === 'GET'
+      ? await dedupeRead(
+          `${window.localStorage.getItem('evidenceclass.workspace_id') ?? ''}::${path}`,
+          send,
+        )
+      : await send()
+  if (!response.ok) {
+    if (response.status === 401) throw new Error('登录状态已失效，请重新登录')
+    throw new Error(`请求失败（${response.status}）`)
+  }
+  // 204 没有响应体，直接 response.json() 会抛错；删除类接口返回的就是 204。
+  if (response.status === 204) return {} as T
   return response.json() as Promise<T>
+}
+
+/** 把接口返回的失败字段整理成结构化对象；老记录只有 error_code 时按码反查。 */
+function toFailure(raw: Record<string, unknown>): JobFailure | undefined {
+  const code = raw.error_code ? String(raw.error_code) : undefined
+  if (!code) return undefined
+  const action = raw.error_action ? (String(raw.error_action) as JobFailure['action']) : undefined
+  return {
+    code,
+    category: raw.error_category ? String(raw.error_category) : undefined,
+    retryable: typeof raw.error_retryable === 'boolean' ? raw.error_retryable : undefined,
+    action,
+    hint: raw.error_hint ? String(raw.error_hint) : undefined,
+    stage: raw.failed_stage ? String(raw.failed_stage) : undefined,
+    message: raw.error_message ? String(raw.error_message) : undefined,
+  }
 }
 
 export async function listJobs(): Promise<Job[]> {
   if (USE_MOCK) return new Promise(resolve => setTimeout(() => resolve(mockJobs), 240))
   const jobs = await request<JobResponse[]>('/jobs')
-  return jobs.map(job => ({ id: String(job.job_id), title: String((job as JobResponse & { title?: unknown }).title ?? `分析任务 · ${String(job.job_id).slice(0, 8)}`), mode: String(job.mode ?? 'video').toUpperCase() as Job['mode'], status: String(job.status ?? 'QUEUED').toUpperCase() as Job['status'], progress: Number(job.progress ?? 0), createdAt: formatDate(job.created_at), error: job.error_code ? String(job.error_code) : undefined, evidenceCount: 0 }))
+  return jobs.map(job => ({ id: String(job.job_id), title: String((job as JobResponse & { title?: unknown }).title ?? `分析任务 · ${String(job.job_id).slice(0, 8)}`), mode: String(job.mode ?? 'video').toUpperCase() as Job['mode'], status: String(job.status ?? 'QUEUED').toUpperCase() as Job['status'], progress: Number(job.progress ?? 0), createdAt: formatDate(job.created_at), error: job.error_code ? String(job.error_code) : undefined, failure: toFailure(job as unknown as Record<string, unknown>), evidenceCount: 0 }))
 }
 
 function formatDate(value: unknown): string {
@@ -52,7 +123,7 @@ export async function getRun(jobId: string): Promise<{ job: Job; steps: AgentSte
   const runs = await request<Array<Record<string, unknown>>>(`/jobs/${jobId}/agent-runs`)
   const runId = runs.at(-1)?.run_id
   const rawSteps = runId ? await request<Array<Record<string, unknown>>>(`/agent-runs/${runId}/steps`) : []
-  const job: Job = { id: String(rawJob.job_id), title: String(rawJob.title ?? `分析任务 · ${jobId.slice(0, 8)}`), mode: String(rawJob.mode ?? 'video').toUpperCase() as Job['mode'], status: String(rawJob.status ?? 'QUEUED').toUpperCase() as Job['status'], progress: Number(rawJob.progress ?? 0), createdAt: formatDate(rawJob.created_at), error: rawJob.error_code ? String(rawJob.error_code) : undefined, evidenceCount: 0 }
+  const job: Job = { id: String(rawJob.job_id), title: String(rawJob.title ?? `分析任务 · ${jobId.slice(0, 8)}`), mode: String(rawJob.mode ?? 'video').toUpperCase() as Job['mode'], status: String(rawJob.status ?? 'QUEUED').toUpperCase() as Job['status'], progress: Number(rawJob.progress ?? 0), createdAt: formatDate(rawJob.created_at), error: rawJob.error_code ? String(rawJob.error_code) : undefined, failure: toFailure(rawJob), attempt: Number(rawJob.attempt ?? 1), evidenceCount: 0 }
   const steps: AgentStep[] = rawSteps.map((step, index) => ({ id: String(step.step_id ?? index), name: String(step.node ?? `step_${index + 1}`), label: String(step.node ?? `执行节点 ${index + 1}`), status: normalizeStepStatus(step.status), summary: `结构化执行记录 · ${String(step.output_hash ?? '等待结果')}`, duration: undefined, retryCount: 0 }))
   return { job, steps }
 }
@@ -65,10 +136,106 @@ function normalizeStepStatus(value: unknown): AgentStep['status'] {
   return 'pending'
 }
 
+/** 证据来源类型 → 界面标签。 */
+const SOURCE_TYPE_LABELS: Record<string, string> = {
+  observation: '视觉观察',
+  asr_transcript: '语音转写',
+  ocr_text: '画面文字',
+  deterministic: '确定性指标',
+  retrieval: '知识检索',
+  explanation: '解释',
+  // 视觉证据的 source_type 直接取分析模式（video / image / structured），
+  // 不映射的话徽章上会显示成一个英文单词。
+  video: '画面观察',
+  image: '画面观察',
+  structured: '结构化输入',
+  speech: '语音转写',
+}
+
+/**
+ * 把源素材取成可直接喂给 ``<video>`` / ``<img>`` 的 blob 地址。
+ *
+ * 与帧端点同理：素材内容端点在本地模式下需要 Authorization 头，而 ``<video>``
+ * 标签自己不会带，所以必须先带鉴权取回字节再转 blob。调用方用完负责
+ * ``URL.revokeObjectURL``。
+ */
+export async function fetchAssetBlobUrl(
+  jobId: string,
+  assetId: string,
+): Promise<string | null> {
+  if (USE_MOCK) return null
+  try {
+    const blob = await fetchArtifactBlob(`/api/v1/jobs/${jobId}/assets/${assetId}/content`)
+    return URL.createObjectURL(blob)
+  } catch {
+    return null
+  }
+}
+
+/**
+ * 秒 → ``mm:ss``。
+ *
+ * 证据的时间轴标签必须是「时钟读数」而不是「15.0s」：用户要拿它对进度条，
+ * 论文里引用也要能直接写成 00:15。
+ */
+export function formatClock(seconds: number | null): string {
+  if (seconds == null || !Number.isFinite(seconds) || seconds < 0) return ''
+  const total = Math.round(seconds)
+  const minutes = Math.floor(total / 60)
+  const rest = total % 60
+  return `${String(minutes).padStart(2, '0')}:${String(rest).padStart(2, '0')}`
+}
+
 export async function listEvidence(jobId: string): Promise<Evidence[]> {
   if (USE_MOCK) return new Promise(resolve => setTimeout(() => resolve(mockEvidence), 180))
   const items = await request<Array<Record<string, unknown>>>(`/jobs/${jobId}/evidence`)
-  return items.map((item, index) => ({ id: String(item.evidence_id ?? `EV-${index + 1}`), time: '未知时间', source: String(item.source_ref ?? 'unknown'), tag: '观察', region: '未标注区域', review: '未知', observation: String(item.fact ?? '未提供原始观察'), deterministic: '后端未返回确定性字段', explanation: String(item.limitations ?? '暂无解释'), confidence: 0 }))
+  return items.map((item, index) => {
+    const limitations = Array.isArray(item.limitations) ? item.limitations.map(String) : []
+    const sourceType = String(item.source_type ?? 'observation')
+    // 保留原始秒数：界面据此回调 /jobs/{id}/frames 取当时的画面，并把播放器
+    // 定位到这一刻。没有它就是「整段素材的全局观察」，不该伪装成某个时刻。
+    const startSec =
+      typeof item.timestamp_start_sec === 'number' ? item.timestamp_start_sec : null
+    const endSec = typeof item.timestamp_end_sec === 'number' ? item.timestamp_end_sec : null
+    return {
+      id: String(item.evidence_id ?? `EV-${index + 1}`),
+      time: formatClock(startSec) || (endSec != null ? formatClock(endSec) : ''),
+      timestampSec: startSec,
+      timeEndSec: endSec,
+      sourceType,
+      source: SOURCE_TYPE_LABELS[sourceType] ?? sourceType,
+      // source_ref 是「证据来自哪一帧/哪一段」的内部编号，界面上作为定位信息
+      // 展示（帧 1、片段 3），不再当作「来源」——那样只会显示一个光秃秃的数字。
+      frameRef: String(item.source_ref ?? ''),
+      tag: SOURCE_TYPE_LABELS[sourceType] ?? sourceType,
+      region: '',
+      review: '未知' as const,
+      observation: String(item.fact ?? '未提供原始观察'),
+      deterministic: '',
+      limitations,
+      explanation: '',
+      // 模型没给置信度就是 null（未提供）。把它写成 0 会在界面上显示
+      // 「置信度 0%」——那是替模型编了一个它从未表达过的判断。
+      confidence: typeof item.confidence === 'number' ? item.confidence : null,
+    }
+  })
+}
+
+/**
+ * 取任务源素材在某一时刻的画面，返回可直接给 `<img>` 用的 blob URL。
+ *
+ * 用 fetch + blob 而不是直接写 `<img src>`：帧端点需要 Authorization 头，
+ * 而 `<img>` 标签无法携带它。调用方用完应当 URL.revokeObjectURL 释放。
+ */
+export async function fetchJobFrame(
+  jobId: string,
+  atSeconds: number,
+): Promise<string | null> {
+  if (USE_MOCK) return null
+  const response = await rawRequest(`/jobs/${jobId}/frames?at=${atSeconds.toFixed(3)}`)
+  if (!response.ok) return null
+  const blob = await response.blob()
+  return URL.createObjectURL(blob)
 }
 
 export async function listAssets(jobId: string): Promise<Array<Record<string, unknown>>> {
@@ -88,10 +255,23 @@ export async function completeUpload(jobId: string, uploadId: string, expectedSi
 
 export async function uploadToSignedUrl(url: string, file: File, onProgress?: (progress: number) => void): Promise<void> {
   if (!url) return
+  // memory:// 之类不是浏览器能访问的协议：出现它说明后端把上传地址当成对象存储地址，
+  // 也就是本地模式的替换逻辑没生效（多半是后端还跑着旧版本）。这里明确报错，
+  // 否则浏览器只给一个 CORS 报错，界面上看起来就是「点了没反应」。
+  if (!url.startsWith('/') && !/^https?:/i.test(url)) {
+    throw new Error(
+      `上传地址不可用（${url.split(':')[0]}://）：后端可能仍是旧版本，请重启后端服务后重试。`,
+    )
+  }
+  const sameOrigin = isSameOriginUrl(url)
+  const token = sameOrigin ? window.localStorage.getItem('evidenceclass.access_token') : null
+  const workspace = sameOrigin ? window.localStorage.getItem('evidenceclass.workspace_id') : null
   await new Promise<void>((resolve, reject) => {
     const xhr = new XMLHttpRequest()
     xhr.open('PUT', url)
     xhr.setRequestHeader('Content-Type', file.type || 'application/octet-stream')
+    if (token) xhr.setRequestHeader('Authorization', `Bearer ${token}`)
+    if (workspace) xhr.setRequestHeader('X-Workspace-ID', workspace)
     xhr.upload.onprogress = event => { if (event.lengthComputable) onProgress?.(Math.round((event.loaded / event.total) * 100)) }
     xhr.onload = () => xhr.status >= 200 && xhr.status < 300 ? resolve() : reject(new Error(`上传失败（${xhr.status}）`))
     xhr.onerror = () => reject(new Error('上传连接失败'))
@@ -104,8 +284,30 @@ export async function sha256Hex(file: File): Promise<string> {
   return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('')
 }
 
+/**
+ * 取产物内容。
+ *
+ * 报告、分析结果、证据导出都走这里：同源地址带上鉴权头，外部预签名地址原样请求。
+ * 直接用 window.open / <a href> 打开同源产物地址是行不通的——浏览器发起的跳转
+ * 带不上 Authorization 头，后端会回 401，用户看到的就是「点了没反应」。
+ */
+export async function fetchArtifactBlob(url: string): Promise<Blob> {
+  const response = isSameOriginUrl(url)
+    ? await fetch(url, { headers: authHeaders() })
+    : await fetch(url)
+  if (!response.ok) throw new Error(`无法获取产物（${response.status}）`)
+  return response.blob()
+}
+
+/** 把产物取成临时地址，供 <a download> 或新标签页打开使用。 */
+export async function artifactObjectUrl(url: string): Promise<string> {
+  return URL.createObjectURL(await fetchArtifactBlob(url))
+}
+
 export async function listArtifacts(jobId: string): Promise<Array<Record<string, unknown>>> {
-  if (USE_MOCK) return jobId === 'job_8f21' ? mockArtifacts : []
+  // Mock 模式只有一个演示任务，直接返回它的产物即可（不必按 id 判断，
+  // 那种写法会把演示 id 带进生产产物）。
+  if (USE_MOCK) return mockArtifacts
   return request<Array<Record<string, unknown>>>(`/jobs/${jobId}/artifacts`)
 }
 
@@ -116,6 +318,17 @@ export async function startJob(jobId: string): Promise<Record<string, unknown>> 
     return { job_id: jobId, run_id: `run_${Date.now()}`, job_status: job?.status ?? 'RUNNING', run_status: 'INSPECTING' }
   }
   return request<Record<string, unknown>>(`/jobs/${jobId}/start`, { method: 'POST', headers: { 'Idempotency-Key': crypto.randomUUID() } })
+}
+
+/**
+ * 删除任务（阶段 13.3）。
+ *
+ * 后端会先写删除审计，再把任务标记为待清理并计算保留期，到期后清理对象存储；
+ * 需要 Owner 权限（`job:delete`）。
+ */
+export async function deleteJob(jobId: string): Promise<void> {
+  if (USE_MOCK) return
+  await request(`/jobs/${jobId}`, { method: 'DELETE' })
 }
 
 export async function cancelJob(jobId: string): Promise<Job | null> {
@@ -157,6 +370,401 @@ export async function login(email: string, password: string): Promise<LoginRespo
 export async function register(email: string, password: string, workspaceName: string): Promise<LoginResponse> {
   if (USE_MOCK) return { access_token: 'mock-token', token_type: 'bearer', user_id: 'mock-user', workspace_id: 'workspace_mock' }
   return request<LoginResponse>('/auth/register', { method: 'POST', body: JSON.stringify({ email, password, workspace_name: workspaceName }) })
+}
+
+export type MeResponse = {
+  user_id: string
+  email: string | null
+  workspace_id: string
+  workspace_name: string | null
+  role: string
+}
+
+export type WorkspaceSummary = {
+  workspace_id: string
+  name: string
+  role: string
+  is_current: boolean
+}
+
+export type PasswordResetAccepted = {
+  status: string
+  expires_in_seconds: number
+  /** local = 本地模式直接回给界面；log = 只写服务端日志。 */
+  delivery: 'local' | 'log'
+  code?: string | null
+}
+
+export async function getMe(): Promise<MeResponse> {
+  if (USE_MOCK) {
+    return {
+      user_id: 'mock-user',
+      email: 'demo@example.test',
+      workspace_id: 'workspace_mock',
+      workspace_name: '演示工作区',
+      role: 'OWNER',
+    }
+  }
+  return request<MeResponse>('/me')
+}
+
+/** 当前账号的工作空间列表；侧栏切换器据此渲染。 */
+export async function listWorkspaces(): Promise<WorkspaceSummary[]> {
+  if (USE_MOCK) {
+    return [{ workspace_id: 'workspace_mock', name: '演示工作区', role: 'OWNER', is_current: true }]
+  }
+  return request<WorkspaceSummary[]>('/workspaces')
+}
+
+/** 新建工作空间，创建者即 OWNER。 */
+export async function createWorkspace(name: string): Promise<WorkspaceSummary> {
+  if (USE_MOCK) {
+    return { workspace_id: `workspace_${Date.now()}`, name, role: 'OWNER', is_current: false }
+  }
+  return request<WorkspaceSummary>('/workspaces', {
+    method: 'POST',
+    body: JSON.stringify({ name }),
+  })
+}
+
+/**
+ * 申请重置密码。
+ *
+ * 后端**无论邮箱是否注册过都返回 202**，所以界面不能拿它判断账号是否存在，
+ * 也不应该给出「该邮箱未注册」这类提示——那等于把接口变成账号探测器。
+ */
+export async function requestPasswordReset(email: string): Promise<PasswordResetAccepted> {
+  if (USE_MOCK) {
+    return { status: 'accepted', expires_in_seconds: 900, delivery: 'local', code: '123456' }
+  }
+  return request<PasswordResetAccepted>('/auth/password-reset/request', {
+    method: 'POST',
+    body: JSON.stringify({ email }),
+  })
+}
+
+export async function confirmPasswordReset(
+  email: string,
+  code: string,
+  newPassword: string,
+): Promise<void> {
+  if (USE_MOCK) return
+  await request('/auth/password-reset/confirm', {
+    method: 'POST',
+    body: JSON.stringify({ email, code, new_password: newPassword }),
+  })
+}
+
+/** 把当前工作空间切到另一个：只改本地记录，后端靠 X-Workspace-ID 识别。 */
+export function setCurrentWorkspace(workspaceId: string): void {
+  window.localStorage.setItem('evidenceclass.workspace_id', workspaceId)
+}
+
+export function currentWorkspaceId(): string | null {
+  return window.localStorage.getItem('evidenceclass.workspace_id')
+}
+
+/**
+ * 彻底退出登录。
+ *
+ * 只删 token 是不够的：工作区相关的会话状态（事件游标、上次问答 id、选中的
+ * 证据）和 React Query 的缓存都还留着，换账号登录后会看到上一个账号的数据。
+ * 这里把 ``evidenceclass.*`` 全部清掉，由调用方再清查询缓存并硬跳登录页——
+ * 硬跳是为了丢掉内存里的一切组件状态，软跳转做不到这一点。
+ */
+export function clearSession(): void {
+  const keys: string[] = []
+  for (let index = 0; index < window.localStorage.length; index += 1) {
+    const key = window.localStorage.key(index)
+    if (key && key.startsWith('evidenceclass.') && key !== 'evidenceclass.theme') {
+      keys.push(key)
+    }
+  }
+  keys.forEach(key => window.localStorage.removeItem(key))
+}
+
+// ---------------------------------------------------------------- 工作区成员与策略
+// 阶段 13.1 的成员管理面与 13.5 的模型出境开关：这两项此前只有后端接口，
+// 界面里没有入口，等于用户无法真正使用。
+
+export type WorkspaceMember = {
+  user_id: string
+  email: string
+  role: string
+  created_at?: string | null
+}
+
+export type WorkspacePolicy = {
+  workspace_id: string
+  /** **最终生效**的策略：界面显示与权限判断都以它为准。 */
+  egress_policy: string
+  /** 工作区显式设置的值；`null` 表示未设置，跟随部署默认。 */
+  egress_policy_explicit?: string | null
+  /** 生效值来源：`workspace`（工作区显式配置）或 `deployment`（部署默认）。 */
+  egress_policy_source?: string
+  /** 部署默认值。界面写「跟随服务端默认」时必须能展开成具体值。 */
+  deployment_egress_policy?: string
+}
+
+/** 部署默认策略的兜底值：与后端 `egress.py` 的代码兜底保持一致（fail-closed）。 */
+const FALLBACK_DEPLOYMENT_POLICY = 'local_only'
+
+function mockWorkspacePolicy(explicit: string | null): WorkspacePolicy {
+  const deployment = FALLBACK_DEPLOYMENT_POLICY
+  return {
+    workspace_id: 'workspace_mock',
+    egress_policy: explicit ?? deployment,
+    egress_policy_explicit: explicit,
+    egress_policy_source: explicit ? 'workspace' : 'deployment',
+    deployment_egress_policy: deployment,
+  }
+}
+
+export async function listWorkspaceMembers(): Promise<WorkspaceMember[]> {
+  if (USE_MOCK) return []
+  return request<WorkspaceMember[]>('/workspace/members')
+}
+
+export async function addWorkspaceMember(
+  email: string,
+  role: string,
+): Promise<WorkspaceMember> {
+  if (USE_MOCK) return { user_id: 'mock-member', email, role }
+  return request<WorkspaceMember>('/workspace/members', {
+    method: 'POST',
+    body: JSON.stringify({ email, role }),
+  })
+}
+
+export async function updateWorkspaceMember(
+  userId: string,
+  email: string,
+  role: string,
+): Promise<{ user_id: string; role: string }> {
+  if (USE_MOCK) return { user_id: userId, role }
+  return request<{ user_id: string; role: string }>(`/workspace/members/${userId}`, {
+    method: 'PATCH',
+    body: JSON.stringify({ email, role }),
+  })
+}
+
+export async function removeWorkspaceMember(userId: string): Promise<void> {
+  if (USE_MOCK) return
+  await request(`/workspace/members/${userId}`, { method: 'DELETE' })
+}
+
+export async function getWorkspacePolicy(): Promise<WorkspacePolicy> {
+  if (USE_MOCK) return mockWorkspacePolicy(null)
+  return request<WorkspacePolicy>('/workspace/policy')
+}
+
+/**
+ * 更新工作区出境策略。
+ *
+ * 传 `null` 表示**清除**工作区设置、回到跟随部署默认——这是一次独立操作，
+ * 不是「设为某个值」的特例：用户从「只允许本地」改回「跟随服务端」之后，
+ * 服务端再调整默认值应当继续对它生效。
+ */
+export async function updateWorkspacePolicy(
+  egressPolicy: string | null,
+): Promise<WorkspacePolicy> {
+  if (USE_MOCK) return mockWorkspacePolicy(egressPolicy)
+  return request<WorkspacePolicy>('/workspace/policy', {
+    method: 'PUT',
+    body: JSON.stringify({ egress_policy: egressPolicy }),
+  })
+}
+
+// ---------------------------------------------------------------- 模型选择
+
+/**
+ * 目录里的一个可选模型。
+ *
+ * 「免费与否」与「能不能读图」是选型时决定性的两条信息，因此都在这里如实
+ * 标出，而不是让用户去读文档。
+ */
+export type ModelOption = {
+  id: string
+  label: string
+  provider: string
+  capability: 'text' | 'vision'
+  free: boolean
+  /** 调用是否会把数据发到本机之外。 */
+  external: boolean
+  context_window: number
+  max_output_tokens: number
+  summary: string
+  /** 免费档参考并发数（第三方统计，官方控制台为准）。 */
+  advisory_concurrency?: number | null
+  deprecated?: boolean
+  superseded_by?: string | null
+  billing_hint?: string
+  requires_api_key?: boolean
+}
+
+export type ModelCatalog = {
+  workspace_id: string
+  text_models: ModelOption[]
+  vision_models: ModelOption[]
+  /** 当前生效的模型（已应用默认值回退）。 */
+  chat_model: string
+  vision_model: string
+  /** 用户显式选过的值；null 表示跟随默认。 */
+  selected_chat_model: string | null
+  selected_vision_model: string | null
+  glm_api_key_configured: boolean
+  glm_base_url: string
+  local_qwen_configured: boolean
+  funasr_base_url: string
+  egress_policy: string
+}
+
+export type ModelCheckResult = {
+  ok: boolean
+  model: string
+  capability: string
+  detail: string
+  latency_ms?: number | null
+}
+
+/** Mock 模式下也给出可用的目录，避免设置页在离线演示时整块空白。 */
+function mockCatalog(): ModelCatalog {
+  const glmText: ModelOption[] = [
+    {
+      id: 'glm-4-flash-250414',
+      label: 'GLM-4-Flash-250414',
+      provider: 'zhipu-glm',
+      capability: 'text',
+      free: true,
+      external: true,
+      context_window: 128_000,
+      max_output_tokens: 16_000,
+      summary: '免费，响应快，输出稳定。',
+    },
+    {
+      id: 'glm-4.7-flash',
+      label: 'GLM-4.7-Flash',
+      provider: 'zhipu-glm',
+      capability: 'text',
+      free: true,
+      external: true,
+      context_window: 200_000,
+      max_output_tokens: 128_000,
+      summary: '免费，窗口更大，但更慢。',
+    },
+  ]
+  const glmVision: ModelOption[] = [
+    {
+      id: 'glm-4v-flash',
+      label: 'GLM-4V-Flash',
+      provider: 'zhipu-glm',
+      capability: 'vision',
+      free: true,
+      external: true,
+      context_window: 16_000,
+      max_output_tokens: 1_024,
+      summary: '免费，响应快，输出干净。',
+    },
+  ]
+  const offline: ModelOption[] = [
+    {
+      id: 'offline-deterministic',
+      label: '确定性占位（离线）',
+      provider: 'deterministic',
+      capability: 'text',
+      free: true,
+      external: false,
+      context_window: 8_000,
+      max_output_tokens: 1_024,
+      summary: '输出固定、可复现，用于跑通链路。',
+      requires_api_key: false,
+    },
+  ]
+  return {
+    workspace_id: 'workspace_mock',
+    text_models: [...glmText, ...offline],
+    vision_models: [
+      ...glmVision,
+      { ...offline[0], capability: 'vision' as const },
+    ],
+    chat_model: 'glm-4-flash-250414',
+    vision_model: 'glm-4v-flash',
+    selected_chat_model: null,
+    selected_vision_model: null,
+    glm_api_key_configured: false,
+    glm_base_url: 'https://open.bigmodel.cn/api/paas/v4',
+    local_qwen_configured: false,
+    funasr_base_url: '',
+    egress_policy: 'local_only',
+  }
+}
+
+export async function getModels(): Promise<ModelCatalog> {
+  if (USE_MOCK) return mockCatalog()
+  return request<ModelCatalog>('/models')
+}
+
+/**
+ * 更新工作区的模型选择。
+ *
+ * 两个字段都传：`null` 表示「该能力改回跟随默认」。刻意不做部分更新，
+ * 否则「我到底改了什么」会变得依赖于读实现。
+ */
+export async function updateModels(
+  chatModel: string | null,
+  visionModel: string | null,
+): Promise<ModelCatalog> {
+  if (USE_MOCK) {
+    const catalog = mockCatalog()
+    return {
+      ...catalog,
+      selected_chat_model: chatModel,
+      selected_vision_model: visionModel,
+      chat_model: chatModel ?? catalog.chat_model,
+      vision_model: visionModel ?? catalog.vision_model,
+    }
+  }
+  return request<ModelCatalog>('/models', {
+    method: 'PUT',
+    body: JSON.stringify({ chat_model: chatModel, vision_model: visionModel }),
+  })
+}
+
+/** 对某个模型发一次最小请求，确认它真的可用。 */
+export async function checkModel(
+  model: string,
+  capability: 'text' | 'vision',
+): Promise<ModelCheckResult> {
+  if (USE_MOCK) {
+    return { ok: true, model, capability, detail: '离线示例模式，未实际调用', latency_ms: 0 }
+  }
+  return request<ModelCheckResult>('/models/check', {
+    method: 'POST',
+    body: JSON.stringify({ model, capability }),
+  })
+}
+
+/**
+ * 清除与「上一个工作区」绑定的本地状态。
+ *
+ * 换账号后若还留着旧工作区的会话 id 与事件游标，轻则页面空转（后端会以 403
+ * 拒绝越权的工作区），重则把上一次的问答记录展示给新用户。登录/注册成功后
+ * 必须调用一次。
+ */
+export function resetWorkspaceScopedState(): void {
+  const stale: string[] = []
+  for (let index = 0; index < window.localStorage.length; index += 1) {
+    const key = window.localStorage.key(index)
+    if (!key) continue
+    if (
+      key.startsWith('evidenceclass.last_event.') ||
+      key.startsWith('evidenceclass.conversation_id') ||
+      key === 'evidenceclass.selected_evidence'
+    ) {
+      stale.push(key)
+    }
+  }
+  stale.forEach(key => window.localStorage.removeItem(key))
 }
 
 export type Conversation = {
@@ -313,25 +921,132 @@ export async function createJob(title: string, mode: Job['mode']): Promise<Job> 
 export type JobEvent = { eventId: number; type: string; payload: Record<string, unknown> }
 
 /**
- * Fetch-based SSE seam. The UI can attach this in phase ten without changing
- * the API contract; Last-Event-ID is preserved for reconnects.
+ * 让事件流收尾的事件类型。
+ *
+ * 与后端 ``apps/api/event_bus.py`` 的 ``TERMINAL_EVENT_TYPES`` 一一对应：
+ * 收到其中任意一条说明任务已经进入终态，服务端会主动关闭流。
  */
-export async function streamJobEvents(jobId: string, onEvent: (event: JobEvent) => void, signal?: AbortSignal): Promise<void> {
+export const TERMINAL_EVENT_TYPES: ReadonlySet<string> = new Set([
+  'job.succeeded',
+  'job.failed',
+  'job.cancelled',
+  'job.needs_review',
+])
+
+export type JobEventStreamState = 'connecting' | 'open' | 'reconnecting' | 'closed'
+
+/**
+ * 订阅一条任务的实时事件流，断线自动重连。
+ *
+ * 原先这个函数只在页面挂载时连一次：服务端重启、代理掐断、网络抖动之后
+ * 流就永久断了，而调用方只把异常吞掉，界面从此只能靠轮询——这正是日志里
+ * 请求不断重复的根源之一。现在把重连做进这里，调用方拿到的是「一直活着」
+ * 的订阅，并可通过 state 回调提示连接状况。
+ *
+ * 断点续传靠 ``Last-Event-ID``：游标写进 localStorage，即使刷新页面，
+ * 重连后也不会重复收到已经处理过的事件。
+ */
+export async function streamJobEvents(
+  jobId: string,
+  onEvent: (event: JobEvent) => void,
+  options: {
+    signal?: AbortSignal
+    onState?: (state: JobEventStreamState) => void
+    /** 服务端正常结束（收到 done / 流自然读完）时调用，调用方据此停止重连。 */
+    onDone?: () => void
+  } = {},
+): Promise<void> {
   if (USE_MOCK) return
+  const { signal, onState, onDone } = options
+  let attempt = 0
+  while (!signal?.aborted) {
+    onState?.(attempt === 0 ? 'connecting' : 'reconnecting')
+    try {
+      const finished = await readJobEventStream(jobId, onEvent, signal)
+      attempt = 0
+      if (finished) {
+        onState?.('closed')
+        onDone?.()
+        return
+      }
+    } catch (error) {
+      if (signal?.aborted) break
+      // 令牌失效由 rawRequest 统一广播并清会话，这里不再重试，否则会在
+      // 登录页门口空转。
+      if (error instanceof Error && error.message.includes('登录状态已失效')) break
+      // 4xx 是「这个任务确实不能订阅」，重连没有意义；5xx / 网络错误才退避重试。
+      if (/（4\d\d）/.test(error instanceof Error ? error.message : '')) break
+    }
+    if (signal?.aborted) break
+    attempt += 1
+    onState?.('reconnecting')
+    const delay = Math.min(1_000 * 2 ** Math.min(attempt, 4), 15_000)
+    await sleep(delay, signal)
+  }
+  onState?.('closed')
+}
+
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise(resolve => {
+    const timer = window.setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    const onAbort = () => {
+      window.clearTimeout(timer)
+      resolve()
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+/** 读一轮事件流；返回 true 表示服务端主动收尾（应当停止重连）。 */
+async function readJobEventStream(
+  jobId: string,
+  onEvent: (event: JobEvent) => void,
+  signal?: AbortSignal,
+): Promise<boolean> {
   const lastEventId = window.localStorage.getItem(`evidenceclass.last_event.${jobId}`) ?? '0'
-  const response = await rawRequest(`/jobs/${jobId}/events`, { headers: { Accept: 'text/event-stream', 'Last-Event-ID': lastEventId }, signal })
+  const response = await rawRequest(`/jobs/${jobId}/events`, {
+    headers: { Accept: 'text/event-stream', 'Last-Event-ID': lastEventId },
+    signal,
+  })
   if (!response.ok) throw new Error(`SSE 请求失败（${response.status}）`)
   if (!response.body) throw new Error('SSE 响应没有 body')
-  const reader = response.body.getReader(); const decoder = new TextDecoder(); let buffer = ''
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+  let finished = false
   while (true) {
-    const chunk = await reader.read(); if (chunk.done) break
+    const chunk = await reader.read()
+    if (chunk.done) break
     buffer += decoder.decode(chunk.value, { stream: true })
-    const blocks = buffer.split('\n\n'); buffer = blocks.pop() ?? ''
+    const blocks = buffer.split('\n\n')
+    buffer = blocks.pop() ?? ''
     for (const block of blocks) {
-      const id = block.match(/^id:\s*(\d+)/m)?.[1]; const type = block.match(/^event:\s*(.+)$/m)?.[1] ?? 'message'; const data = block.match(/^data:\s*(.+)$/m)?.[1]
-      if (!id || !data) continue
-      window.localStorage.setItem(`evidenceclass.last_event.${jobId}`, id)
-      onEvent({ eventId: Number(id), type, payload: JSON.parse(data) as Record<string, unknown> })
+      // 心跳块（": heartbeat"）按 SSE 规范属于注释，跳过即可。
+      if (block.startsWith(':')) continue
+      const id = block.match(/^id:\s*(\d+)/m)?.[1]
+      const type = block.match(/^event:\s*(.+)$/m)?.[1] ?? 'message'
+      const data = block.match(/^data:\s*(.+)$/m)?.[1]
+      if (!data) continue
+      if (id) window.localStorage.setItem(`evidenceclass.last_event.${jobId}`, id)
+      const payload = safeParse(data) ?? {}
+      // 服务端在任务进入终态后主动收尾，此时不该再重连——重连会被立刻
+      // 再次结束，白白多打一串请求。
+      if (TERMINAL_EVENT_TYPES.has(type)) finished = true
+      onEvent({ eventId: id ? Number(id) : 0, type, payload })
     }
+  }
+  return finished
+}
+
+/** 事件体不是合法 JSON 时不要炸掉整条流——丢掉这一条就够了。 */
+function safeParse(data: string): Record<string, unknown> | null {
+  try {
+    const parsed: unknown = JSON.parse(data)
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null
+  } catch {
+    return null
   }
 }

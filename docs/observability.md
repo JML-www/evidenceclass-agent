@@ -74,16 +74,45 @@ stage histograms as the operations panel.
 ## Reliability verdicts
 
 `classify_infrastructure_error` maps an exception to a verdict so the API, the queue guard and the
-fault report agree on the outcome:
+fault report agree on the outcome. Every verdict now carries **three** things beyond the code:
+`category` (which layer failed), `retryable`, and `user_action` (what the UI should offer).
 
-| Condition | Code | Resolution |
-|---|---|---|
-| Provider 429 / timeout | `MODEL_RATE_LIMITED`, `MODEL_TIMEOUT` | `RETRY` (bounded) |
-| Database pool exhausted | `DB_CONNECTION_EXHAUSTED` | `BACKPRESSURE` |
-| Broker or network down | `BROKER_UNAVAILABLE` | `BACKPRESSURE` |
-| Media subprocess over budget | `SUBPROCESS_STUCK` | `DEGRADE` |
-| Worker process exit | `WORKER_INTERRUPTED` | `RETRY` from checkpoint |
-| Unrecognized | `UNCLASSIFIED_INFRASTRUCTURE_ERROR` | `FAIL` |
+Design rule: **the backend owns the remediation; the frontend only renders it.** The UI never
+guesses why a run failed — it renders the action the catalogue provides.
+
+| Code | Category | Retryable | Resolution | UI action |
+|---|---|---|---|---|
+| `DB_SCHEMA_DRIFT` | `SCHEMA` | no | `FAIL` | `RESTART_TO_HEAL` |
+| `DB_CONNECTION_EXHAUSTED` | `DATABASE` | yes | `BACKPRESSURE` | `WAIT_AND_RETRY` |
+| `DB_OPERATIONAL_ERROR` | `DATABASE` | no | `FAIL` | `CONTACT_SUPPORT` |
+| `MEDIA_UNSUPPORTED` / `MEDIA_CORRUPT` / `MEDIA_LIMIT_EXCEEDED` | `MEDIA` | no | `FAIL` | `FIX_MEDIA` |
+| `SUBPROCESS_STUCK` | `MEDIA` | no | `DEGRADE` | `FIX_MEDIA` |
+| `MODEL_RATE_LIMITED` | `MODEL` | yes | `RETRY` | `WAIT_AND_RETRY` |
+| `MODEL_UNAVAILABLE` | `MODEL` | yes | `RETRY` | `RESTART_TO_HEAL` |
+| `MODEL_BUDGET_EXCEEDED` / `BUDGET_EXCEEDED` | `BUDGET` | no | `DEGRADE` | `FIX_INPUT` |
+| `BROKER_UNAVAILABLE` / `QUEUE_OVERLOADED` | `BROKER` | yes | `BACKPRESSURE` | `WAIT_AND_RETRY` |
+| `WORKER_INTERRUPTED` | `INTERNAL` | yes | `RETRY` | `RETRY` |
+| `AGENT_RUN_FAILED` | `INTERNAL` | yes | `RETRY` | `RETRY` |
+| `EGRESS_DENIED` / `PERMISSION_DENIED` | `PERMISSION` | no | `FAIL` | `CONTACT_SUPPORT` / `NONE` |
+| `UNCLASSIFIED_INFRASTRUCTURE_ERROR` | `INTERNAL` | no | `FAIL` | `CONTACT_SUPPORT` |
+
+The catalogue lives in one place (`_FAILURE_SPECS` in `packages/observability/reliability.py`);
+adding a failure type there updates the API, the worker and the UI together.
+
+### Why `DB_SCHEMA_DRIFT` exists
+
+A `SQLite` database created before a model change lacks the new columns. `create_all` never adds
+columns to an existing table, so the first write raises
+`OperationalError: table X has no column named Y` — surfacing to the user as a *media* problem.
+The correct remedy is to restart the service (`packages/persistence/local_schema.py` self-heals the
+schema on startup), never to re-upload the asset. Recording the exception class name as the error
+code made that distinction impossible, which is why classification now happens in one place.
+
+### Legacy rows
+
+Failures recorded before these columns existed stored an exception class name (e.g.
+`OperationalError`) as the code. `classify_recorded_failure` repairs such rows **at read time**,
+using the stored `error_message` to recover the real cause, so no data backfill is needed.
 
 ## Queue protection
 
@@ -94,9 +123,80 @@ Single tasks beyond `max_task_seconds` or `max_task_memory_mb` are rejected with
 `QUEUE_TASK_TOO_LONG` / `QUEUE_TASK_TOO_LARGE`. Repeated GPU OOM degrades the batch on the first
 event and escalates to human review afterwards instead of retrying the same workload.
 
+### Known boundary: the admission window is per-process
+
+`QueueGuard` keeps its counters in process memory (a `deque` plus a dict). That is correct for the
+default `inline`/`manual` modes, where one process owns the queue. Under `celery` with more than one
+worker replica, each replica counts only its own in-flight work, so the configured "global" ceiling
+is effectively **multiplied by the number of replicas**. The API logs a warning at startup in
+`celery` mode so this is visible rather than silent. A true global limit needs shared state
+(Redis or a database counter); it is not implemented yet.
+
+## Automatic retry
+
+A failure is retried automatically when the catalogue marks it `retryable`, the attempt budget
+(`EVIDENCECLASS_MAX_ATTEMPTS`, default 3) is not exhausted, and a queue is wired up to accept the
+next attempt. Retries back off exponentially (`EVIDENCECLASS_RETRY_BASE_DELAY_SECONDS`, default 2s)
+capped by `EVIDENCECLASS_RETRY_MAX_DELAY_SECONDS` (default 30s). The delay is honoured by the
+broker in `celery` mode (`countdown`) and by a timer for the in-process queue, so a waiting retry
+never occupies a worker slot.
+
+Each attempt is a **separate `agent_runs` row** carrying its own `attempt` number and
+`failure_code` / `failure_category` / `failure_retryable` / `failure_stage`. The previous attempt is
+never overwritten, so "how many times did this run, and why did each fail" stays answerable — the
+prerequisite for auditing a run.
+
+`manual` mode disables automatic retry (`retry_enabled` is false), because in that mode a human
+drives execution and a self-rescheduling job would hang in `QUEUED` with nothing to pick it up.
+
 Tune with `EVIDENCECLASS_QUEUE_MAX_QUEUED`, `EVIDENCECLASS_QUEUE_MAX_WEIGHT` and
 `EVIDENCECLASS_QUEUE_MAX_TASK_SECONDS`; disable the metrics route with
 `EVIDENCECLASS_METRICS_ENABLED=0`.
+
+## Reading the request log
+
+The API process logs one line per request with a timestamp and the handler latency:
+
+```
+INFO:     2026-09-28 15:26:15,135 127.0.0.1:64666 - "GET /api/v1/jobs HTTP/1.1" 200 OK
+INFO:     2026-09-28 15:26:15,138 GET /api/v1/jobs -> 200 (2.6ms)
+```
+
+The `-> 200 (2.6ms)` line comes from the duration middleware in `apps/api/main.py`. It exists because
+the uvicorn default format has neither a timestamp nor a duration: a healthy scheduled refresh and a
+runaway loop look identical in it. With the duration present the two are easy to tell apart — a
+healthy refresh is single-digit milliseconds and arrives on a stable interval, whereas a loop shows
+up as the same path repeating far faster than any configured interval.
+
+### "The log keeps repeating the same requests"
+
+This is normally **expected client behaviour, not a server fault**. While a job is `QUEUED` or
+`RUNNING` the browser refreshes the task state so the progress bar moves. The intended traffic is:
+
+| Source | Interval | Stops when |
+|---|---|---|
+| Current task (`['run', jobId]`) | 5s, only while no live push is available | job reaches a terminal state, or the SSE stream takes over |
+| Sidebar task list (`['jobs']`) | 10s, only while some job is live | no job is `QUEUED`/`RUNNING` |
+| Event stream (`/jobs/{id}/events`) | one long-lived connection | job reaches a terminal state |
+
+How to tell the two cases apart:
+
+1. **Is the interval stable and does it stop?** A poll stops as soon as the job finishes. If requests
+   keep arriving after the job is `SUCCEEDED`/`FAILED`, that is a real defect.
+2. **Is the interval collapsing?** Several timer once existed for the same data. Since they would all
+   request the same path, this shows up as the *same* path several times per interval. The task
+   workspace now owns the single subscription, and same-tick duplicate `GET`s are collapsed in
+   `apps/web/src/api/client.ts`.
+3. **Is the tab in the background?** Polling is suspended while `document.visibilityState` is
+   `hidden`, so a hidden tab should produce **no** request log at all. Traffic from a hidden tab means
+   the visibility guard was bypassed.
+4. **Is the stream reconnecting in a tight loop?** After a terminal event the stream closes and the
+   client must stop reconnecting. A tight `GET /jobs/{id}/events` loop means the terminal event type
+   lists on the two sides disagree — `apps/api/event_bus.py` and `apps/web/src/api/client.ts`. Both
+   are pinned by tests.
+
+Because `GET /api/v1/jobs` also appears once at page load per view, a burst on navigation is normal;
+what matters is whether it settles into a stable interval and then stops.
 
 ## Incident record
 

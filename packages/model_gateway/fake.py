@@ -59,6 +59,9 @@ class FakeScenario(str, Enum):
 class FakeModelGateway:
     """Implement every capability Protocol without importing network clients."""
 
+    #: 进程内的确定性占位实现，数据不出本机——出境策略据此判定它不需要授权。
+    provider = "fake"
+
     def __init__(
         self,
         *,

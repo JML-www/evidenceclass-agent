@@ -136,6 +136,7 @@ class JobLifecycleService:
                 status=AgentRunState.INITIALIZING.value,
                 budget_json={},
                 active_slot="active",
+                attempt=1,
             )
             session.add(run)
             session.flush()
@@ -169,7 +170,7 @@ class JobLifecycleService:
         job_id: UUID,
         idempotency_key: str,
     ) -> dict[str, Any]:
-        """Requeue a failed run while retaining its audit history."""
+        """为失败的任务排下一次尝试，旧尝试原样留档。"""
 
         endpoint = f"POST /jobs/{job_id}/retry"
 
@@ -185,24 +186,56 @@ class JobLifecycleService:
                 raise ResourceNotFound("job not found")
             if job.status != JobState.FAILED.value:
                 raise ValueError("only a failed job can be retried")
-            run = session.scalar(
+            previous = session.scalar(
                 select(AgentRun)
                 .where(AgentRun.job_id == job_id)
-                .order_by(AgentRun.created_at.desc())
+                .order_by(AgentRun.attempt.desc(), AgentRun.created_at.desc())
                 .limit(1)
             )
-            if run is None:
+            if previous is None:
                 raise ValueError("job has no Agent run to retry")
+
+            # 旧尝试退场：保留它的状态、失败结论与检查点，作为审计痕迹。
+            # 关键点是**不覆盖**它——这正是「可审计」与「反复复用一条 run」的区别。
+            previous.active_slot = None
+
+            attempt = int(previous.attempt) + 1
+            run = AgentRun(
+                id=uuid4(),
+                job_id=job_id,
+                graph_version=previous.graph_version,
+                status=AgentRunState.INITIALIZING.value,
+                budget_json={},
+                active_slot="active",
+                attempt=attempt,
+            )
+            session.add(run)
+            session.flush()
+
             job.status = JobState.QUEUED.value
             job.progress = 0
-            run.status = AgentRunState.INITIALIZING.value
-            run.active_slot = "active"
-            run.checkpoint_id = run.checkpoint_id
+            job.attempt = attempt
+            # 清掉上一次失败的展示字段：任务已经重新排队，不再是失败态。
+            # 保留的话界面会在「正在运行」的同时继续显示上一条错误和它的处置
+            # 按钮，用户会以为任务还没重试、于是反复点。失败历史不受影响——
+            # 它现在同时存在于旧 AgentRun 的 failure_* 字段与 job_events 里。
+            job.error_code = None
+            job.error_message = None
+            job.error_category = None
+            job.error_retryable = None
+            job.error_action = None
+            job.error_hint = None
+            job.failed_stage = None
             session.add(
                 OutboxEvent(
                     topic="agent.run.requested",
                     aggregate_id=run.id,
-                    payload_json={"job_id": str(job_id), "run_id": str(run.id), "action": "retry"},
+                    payload_json={
+                        "job_id": str(job_id),
+                        "run_id": str(run.id),
+                        "action": "retry",
+                        "attempt": attempt,
+                    },
                 )
             )
             return {
@@ -210,6 +243,7 @@ class JobLifecycleService:
                 "run_id": str(run.id),
                 "job_status": job.status,
                 "run_status": run.status,
+                "attempt": attempt,
             }
 
         return self._idempotency.execute(
@@ -262,6 +296,7 @@ class JobLifecycleService:
                 status=AgentRunState.INITIALIZING.value,
                 budget_json={},
                 active_slot="active",
+                attempt=1,
             )
             job.status = JobState.QUEUED.value
             job.progress = 0

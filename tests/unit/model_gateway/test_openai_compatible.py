@@ -18,6 +18,17 @@ from packages.model_gateway.openai_compatible import OpenAICompatibleAdapter, To
 from packages.model_gateway.raw_responses import InMemoryRawResponseSink
 
 
+@pytest.fixture(autouse=True)
+def _allow_external_egress(monkeypatch):
+    """本文件的用例验证的是适配器与 Provider 的交互行为，而不是出境策略。
+
+    阶段 13.5 的默认策略是 ``local_only``，会把这里的调用全部拦下，因此显式放开。
+    策略本身的拒绝行为由 tests/unit/security/test_stage13_egress.py 覆盖。
+    """
+
+    monkeypatch.setenv("EVIDENCECLASS_EGRESS_POLICY", "media_external_allowed")
+
+
 class StubCompletions:
     def __init__(self, content):
         self.content = content

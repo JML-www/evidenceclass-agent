@@ -48,7 +48,12 @@ from .metrics import (
     set_review_backlog,
     set_worker_active,
 )
-from .reliability import ReliabilityVerdict, classify_infrastructure_error
+from .reliability import (
+    ReliabilityVerdict,
+    classify_infrastructure_error,
+    classify_recorded_failure,
+    spec_verdict,
+)
 from .timing import STAGE_NAMES, StageTimeline, peak_memory_mb
 from .tracing import (
     SPAN_KINDS,
@@ -96,6 +101,7 @@ __all__ = [
     "Tracer",
     "bind",
     "classify_infrastructure_error",
+    "classify_recorded_failure",
     "configure_logging",
     "current",
     "emit_event",
@@ -115,6 +121,7 @@ __all__ = [
     "require_current",
     "set_review_backlog",
     "set_worker_active",
+    "spec_verdict",
     "tracer",
     "validate_record",
 ]

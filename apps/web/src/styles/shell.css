@@ -1,0 +1,806 @@
+/* =========================================================================
+ * Agent 工作台外壳
+ *
+ * 设计取向：对标 Claude Code / Codex 这类"任务为中心"的 agent 工具——
+ * 左侧是"新建 + 任务列表"，主区是当前任务的上下文条 + 页签 + 内容，
+ * 而不是一组平级的后台管理页。
+ *
+ * 命名一律用 agent-* 前缀，与 global.css 的既有类名零冲突；
+ * global.css 继续负责各功能页内部样式，本文件只负责外壳与上下文。
+ * ========================================================================= */
+
+.agent-shell {
+  --rail-width: 276px;
+  display: grid;
+  grid-template-columns: var(--rail-width) minmax(0, 1fr);
+  height: 100vh;
+  height: 100dvh;
+  overflow: hidden;
+  background: var(--canvas);
+}
+
+/* ---------------------------------------------------------------- 左侧栏 */
+
+.agent-rail {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: var(--sidebar);
+  border-right: 1px solid var(--border);
+}
+
+.agent-rail-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-4) var(--space-4) var(--space-3);
+}
+
+.agent-rail-head .agent-brand-mark {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  flex: none;
+  border-radius: var(--radius-md);
+  background: var(--accent);
+  color: var(--accent-text);
+  font-size: var(--font-base);
+  font-weight: 500;
+}
+
+.agent-rail-head b {
+  display: block;
+  font-size: var(--font-base);
+  font-weight: 500;
+  color: var(--text-primary);
+  line-height: 1.25;
+}
+
+.agent-rail-head small {
+  display: block;
+  font-size: var(--font-xs);
+  color: var(--text-tertiary);
+  letter-spacing: 0.01em;
+}
+
+.agent-cta {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+  margin: 0 var(--space-3) var(--space-3);
+  padding: 10px var(--space-3);
+  border: 1px solid var(--accent);
+  border-radius: var(--radius-lg);
+  background: var(--accent);
+  color: var(--accent-text);
+  font: inherit;
+  font-size: var(--font-base);
+  font-weight: 500;
+  cursor: pointer;
+  text-decoration: none;
+  transition: background var(--duration-fast) var(--ease);
+}
+
+.agent-cta:hover {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+}
+
+.agent-rail-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-4);
+  font-size: var(--font-xs);
+  color: var(--text-tertiary);
+}
+
+.agent-rail-label button {
+  border: 0;
+  background: none;
+  padding: 2px 4px;
+  border-radius: var(--radius-sm);
+  color: var(--text-tertiary);
+  font: inherit;
+  font-size: var(--font-xs);
+  cursor: pointer;
+}
+
+.agent-rail-label button:hover {
+  background: var(--sidebar-hover);
+  color: var(--text-secondary);
+}
+
+.agent-rail-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 0 var(--space-2) var(--space-2);
+}
+
+.agent-job {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: var(--radius-md);
+  background: none;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: var(--font-sm);
+  text-align: left;
+  cursor: pointer;
+}
+
+.agent-job:hover {
+  background: var(--sidebar-hover);
+  color: var(--text-primary);
+}
+
+.agent-job.is-active {
+  background: var(--sidebar-active);
+  color: var(--text-primary);
+}
+
+.agent-job-dot {
+  width: 7px;
+  height: 7px;
+  flex: none;
+  border-radius: var(--radius-full);
+  background: var(--text-tertiary);
+}
+
+.agent-job-dot.tone-running {
+  background: var(--info);
+  animation: agent-pulse 1.6s ease-in-out infinite;
+}
+
+.agent-job-dot.tone-review {
+  background: var(--warning);
+}
+
+.agent-job-dot.tone-done {
+  background: var(--success);
+}
+
+.agent-job-dot.tone-failed {
+  background: var(--danger);
+}
+
+@keyframes agent-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+
+.agent-job-text {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.agent-job-text b {
+  display: block;
+  font-weight: 400;
+  color: inherit;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agent-job-text small {
+  display: block;
+  font-size: var(--font-xs);
+  color: var(--text-tertiary);
+}
+
+.agent-rail-empty {
+  padding: var(--space-3) var(--space-4);
+  font-size: var(--font-sm);
+  color: var(--text-tertiary);
+  line-height: var(--leading-normal);
+}
+
+.agent-rail-foot {
+  border-top: 1px solid var(--border);
+  padding: var(--space-2);
+}
+
+.agent-tool {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 10px;
+  border-radius: var(--radius-md);
+  color: var(--text-secondary);
+  font-size: var(--font-sm);
+  text-decoration: none;
+}
+
+.agent-tool:hover {
+  background: var(--sidebar-hover);
+  color: var(--text-primary);
+}
+
+.agent-tool.is-active {
+  background: var(--sidebar-active);
+  color: var(--text-primary);
+}
+
+.agent-account {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  margin-top: var(--space-2);
+  padding: 8px 10px;
+  border: 0;
+  border-top: 1px solid var(--border);
+  background: none;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: var(--font-sm);
+  text-align: left;
+  cursor: pointer;
+}
+
+.agent-account:hover {
+  color: var(--text-primary);
+}
+
+.agent-avatar {
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  flex: none;
+  border-radius: var(--radius-full);
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  color: var(--text-secondary);
+  font-size: var(--font-xs);
+}
+
+.agent-account-text {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.agent-account-text b {
+  display: block;
+  font-weight: 400;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agent-account-text small {
+  display: block;
+  font-size: var(--font-xs);
+  color: var(--text-tertiary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ---------------------------------------------------------------- 主区 */
+
+.agent-main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  background: var(--canvas);
+}
+
+.agent-context {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-5);
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.agent-context-main {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.agent-crumbs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--font-xs);
+  color: var(--text-tertiary);
+}
+
+.agent-context h1 {
+  margin: 2px 0 0;
+  font-size: var(--font-lg);
+  font-weight: 500;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agent-context-meta {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin-top: 4px;
+  font-size: var(--font-xs);
+  color: var(--text-tertiary);
+  font-family: var(--font-mono);
+}
+
+/* 实时推送断线时的提示条：只在异常时出现，正常连接下完全不可见。 */
+.agent-stream-note {
+  margin: 0;
+  padding: 7px var(--space-5);
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-subtle);
+  color: var(--text-secondary);
+  font-size: var(--font-xs);
+}
+
+.agent-icon-button {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  flex: none;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.agent-icon-button:hover {
+  background: var(--surface-hover);
+  color: var(--text-primary);
+}
+
+.agent-menu-button {
+  display: none;
+}
+
+/* 工具页（知识库 / 评测 / 全部任务 / 新建分析）自己带头部标题，
+   桌面上不要再叠加一条上下文条，否则标题会重复。这里只保留移动端的
+   导航开关，桌面端整条隐藏。 */
+.agent-toolbar {
+  display: none;
+}
+
+/* ---------------------------------------------------------------- 页签 */
+
+.agent-tabs {
+  display: flex;
+  gap: var(--space-1);
+  padding: 0 var(--space-5);
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+  overflow-x: auto;
+}
+
+.agent-tab {
+  position: relative;
+  padding: 10px 12px 11px;
+  border: 0;
+  background: none;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: var(--font-sm);
+  white-space: nowrap;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.agent-tab:hover {
+  color: var(--text-primary);
+}
+
+.agent-tab.is-active {
+  color: var(--text-primary);
+  font-weight: 500;
+}
+
+.agent-tab.is-active::after {
+  content: '';
+  position: absolute;
+  inset: auto 8px -1px;
+  height: 2px;
+  border-radius: 2px 2px 0 0;
+  background: var(--accent);
+}
+
+/* 任务内容区：让页面自己滚动，外壳不滚 */
+.agent-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+/* 页签已经提供了标题与状态，这里只保留各页自己的操作按钮（筛选 / 下载 / 计数），
+   去掉重复的 eyebrow + 标题 + 描述块。 */
+.agent-body .page-header {
+  justify-content: flex-end;
+}
+
+.agent-body .page-header > div:first-child {
+  display: none;
+}
+
+/* ---------------------------------------------------------------- 响应式 */
+
+.agent-overlay {
+  display: none;
+}
+
+@media (max-width: 1024px) {
+  .agent-shell {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .agent-rail {
+    position: fixed;
+    inset: 0 auto 0 0;
+    z-index: var(--z-nav);
+    width: var(--rail-width);
+    transform: translateX(-100%);
+    transition: transform var(--duration-base) var(--ease);
+  }
+
+  .agent-shell.rail-open .agent-rail {
+    transform: translateX(0);
+  }
+
+  .agent-shell.rail-open .agent-overlay {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: calc(var(--z-nav) - 1);
+    background: var(--overlay);
+  }
+
+  .agent-menu-button {
+    display: grid;
+  }
+
+  .agent-toolbar {
+    display: flex;
+    align-items: center;
+    gap: var(--space-3);
+    padding: var(--space-2) var(--space-4);
+    border-bottom: 1px solid var(--border);
+    background: var(--surface);
+  }
+
+  .agent-context,
+  .agent-tabs {
+    padding-left: var(--space-4);
+    padding-right: var(--space-4);
+  }
+}
+
+/* 工具页（知识库 / 评测 / 设置 / 全部任务）自己滚动，外壳不滚。 */
+.agent-main > .page {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+/* ---------------------------------------------------------------- 首页 */
+
+.agent-landing {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: var(--space-8) var(--space-6) var(--space-7);
+}
+
+.agent-hero {
+  max-width: 620px;
+  margin: 0 auto var(--space-8);
+  text-align: center;
+}
+
+.agent-hero-mark {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  margin: 0 auto var(--space-4);
+  border-radius: var(--radius-lg);
+  background: var(--accent-subtle);
+  border: 1px solid var(--accent-border);
+  color: var(--accent);
+  font-size: var(--font-xl);
+  font-weight: 500;
+}
+
+.agent-hero h1 {
+  margin: 0 0 var(--space-3);
+  font-size: var(--font-2xl);
+  font-weight: 500;
+  color: var(--text-primary);
+}
+
+.agent-hero p {
+  margin: 0;
+  font-size: var(--font-base);
+  line-height: var(--leading-relaxed);
+  color: var(--text-secondary);
+}
+
+.agent-hero-actions {
+  display: flex;
+  justify-content: center;
+  gap: var(--space-2);
+  margin-top: var(--space-5);
+}
+
+.agent-steps {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: var(--space-3);
+  max-width: 880px;
+  margin: 0 auto var(--space-7);
+}
+
+.agent-step {
+  padding: var(--space-4);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+}
+
+.agent-step-icon {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  margin-bottom: var(--space-3);
+  border-radius: var(--radius-md);
+  background: var(--surface-subtle);
+  color: var(--text-secondary);
+}
+
+.agent-step b {
+  display: block;
+  margin-bottom: 6px;
+  font-size: var(--font-base);
+  font-weight: 500;
+  color: var(--text-primary);
+}
+
+.agent-step p {
+  margin: 0;
+  font-size: var(--font-sm);
+  line-height: var(--leading-normal);
+  color: var(--text-secondary);
+}
+
+.agent-recent {
+  max-width: 880px;
+  margin: 0 auto;
+}
+
+.agent-recent-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  margin-bottom: var(--space-3);
+}
+
+.agent-recent-head h2 {
+  margin: 0;
+  font-size: var(--font-lg);
+  font-weight: 500;
+  color: var(--text-primary);
+}
+
+.agent-recent-head a {
+  font-size: var(--font-sm);
+  color: var(--accent);
+  text-decoration: none;
+}
+
+.agent-recent-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: var(--space-2);
+}
+
+.agent-recent-card {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px var(--space-4);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  color: var(--text-secondary);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.agent-recent-card:hover {
+  border-color: var(--border-strong);
+  background: var(--surface-hover);
+}
+
+.agent-recent-body {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.agent-recent-body b {
+  display: block;
+  font-weight: 400;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agent-recent-body small {
+  display: block;
+  font-size: var(--font-xs);
+  color: var(--text-tertiary);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .agent-job-dot.tone-running {
+    animation: none;
+  }
+}
+
+/* ------------------------------------------------------------ 账号菜单
+   底部账号按钮弹出的面板：工作空间列表 + 新建 + 退出登录。
+   旧版只有「退出登录」一项，换工作空间/换账号都没有入口。 */
+
+.agent-menu {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  min-width: 200px;
+}
+
+.agent-menu-head {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border);
+}
+
+.agent-menu-head b {
+  font-size: var(--font-sm);
+  word-break: break-all;
+}
+
+.agent-menu-head small {
+  color: var(--text-tertiary);
+  font-size: var(--font-xs);
+}
+
+.agent-menu-label {
+  color: var(--text-tertiary);
+  font-size: var(--font-xs);
+}
+
+.agent-menu-list {
+  display: flex;
+  flex-direction: column;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.agent-menu-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 8px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: none;
+  text-align: left;
+  cursor: pointer;
+  color: var(--text-secondary);
+}
+
+.agent-menu-item:hover {
+  background: var(--surface-hover);
+}
+
+.agent-menu-item.is-active {
+  background: var(--accent-subtle);
+  color: var(--accent-text);
+}
+
+.agent-menu-item-main {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.agent-menu-item-main b {
+  font-size: var(--font-sm);
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agent-menu-item-main small {
+  font-size: var(--font-xs);
+  color: var(--text-tertiary);
+}
+
+.agent-menu-create {
+  display: flex;
+  gap: 6px;
+}
+
+.agent-menu-create input {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 5px 8px;
+  font-size: var(--font-sm);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--text-primary);
+}
+
+.agent-menu-message {
+  margin: 0;
+  font-size: var(--font-xs);
+  color: var(--text-tertiary);
+}
+
+.text-button.danger {
+  color: var(--danger, #d9534f);
+}
+
+/* 账号行：加悬停底色与箭头，让它看起来就是可点的入口（原先像普通页脚）。 */
+.agent-account {
+  border-radius: var(--radius-md);
+  transition: background var(--duration-fast) var(--ease);
+}
+
+.agent-account:hover,
+.agent-account.is-open {
+  background: var(--sidebar-hover);
+  color: var(--text-primary);
+}
+
+.agent-account-caret {
+  flex: none;
+  color: var(--text-tertiary);
+  transition: transform var(--duration-fast) var(--ease);
+}
+
+.agent-account.is-open .agent-account-caret {
+  transform: rotate(180deg);
+}
+
+.agent-logout-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 12px;
+}

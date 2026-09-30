@@ -1,6 +1,6 @@
 import React from 'react'
 import { Link, useNavigate } from 'react-router-dom'
-import { register } from '../api/client'
+import { register, resetWorkspaceScopedState } from '../api/client'
 import { IconArrowRight, IconCheck, IconShield } from '../components/icons'
 import { AuthLayout } from './AuthLayout'
 
@@ -38,9 +38,15 @@ export function RegisterPage() {
     }
     setPending(true)
     try {
-      await register(email, password, workspace.trim())
-      // 按「注册 → 登录 → 工作台」的流程：这里不直接放行，而是回到登录页并预填邮箱。
-      navigate('/login', { state: { email, registered: true } })
+      const result = await register(email, password, workspace.trim())
+      // 注册接口直接返回令牌：让它自动登录，省掉「注册完再填一遍密码」。
+      // 换账号场景下必须先丢掉上一个工作区的会话状态。
+      resetWorkspaceScopedState()
+      window.localStorage.setItem('evidenceclass.access_token', result.access_token)
+      if (result.workspace_id) {
+        window.localStorage.setItem('evidenceclass.workspace_id', result.workspace_id)
+      }
+      navigate('/jobs', { replace: true })
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : '注册失败')
     } finally {

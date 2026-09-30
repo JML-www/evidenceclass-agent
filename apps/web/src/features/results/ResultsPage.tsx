@@ -1,12 +1,13 @@
 import React from 'react'
 import { useLocation } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
-import { isMockApi, listArtifacts, listJobs } from '../../api/client'
+import { artifactObjectUrl, fetchArtifactBlob, isMockApi, listArtifacts, listJobs } from '../../api/client'
 import {
   BarMetric,
   Citation,
   EmptyState,
   ErrorState,
+  InfoBlock,
   LoadingState,
   PageHeader,
 } from '../../components'
@@ -23,7 +24,15 @@ type AnalysisMetric = {
 
 type AnalysisResultData = {
   summary?: { overall?: number | null; metrics?: AnalysisMetric }
-  evidence?: Array<{ evidence_id?: string; observation?: string }>
+  evidence?: Array<{
+    evidence_id?: string
+    // 后端证据里承载观察文本的字段是 fact，不是 observation。
+    fact?: string
+    limitations?: string[]
+    confidence?: number
+    source_ref?: string
+    source_type?: string
+  }>
   actions?: Array<{
     actionId?: string
     metricKey?: string
@@ -35,12 +44,14 @@ type AnalysisResultData = {
 
 export function ResultsPage() {
   const location = useLocation()
-  const jobsQuery = useQuery({ queryKey: ['jobs'], queryFn: listJobs, enabled: !isMockApi })
+  // Mock 与生产两种模式都需要这个查询来决定默认任务，不能禁用。
+  const jobsQuery = useQuery({ queryKey: ['jobs'], queryFn: listJobs })
   // Mock 模式才回退到演示任务。真实模式必须来自 URL 或任务列表——这里原先写死了
   // 一个演示 id，使 enabled 恒为真，未选任务时也会真的去请求后端并被 422 拒绝。
+  // Mock 模式下列表本身就返回演示任务，不必在这里写死 id——
+  // 写死的字符串会被打包器带进生产产物。
   const jobId =
-    new URLSearchParams(location.search).get('job_id') ??
-    (isMockApi ? 'job_8f21' : jobsQuery.data?.[0]?.id)
+    new URLSearchParams(location.search).get('job_id') ?? jobsQuery.data?.[0]?.id
   const artifactsQuery = useQuery({
     queryKey: ['artifacts', jobId],
     queryFn: () => listArtifacts(jobId as string),
@@ -61,30 +72,46 @@ export function ResultsPage() {
     queryFn: async () => {
       const url = resultArtifact?.download_url
       if (!url) return null
-      const response = await fetch(String(url))
-      if (!response.ok) throw new Error('无法获取分析产物')
-      return (await response.json()) as AnalysisResultData
+      // 必须走带鉴权的取数：本地模式下产物地址是受保护的 /api/v1 端点，
+      // 裸 fetch 会拿到 401，界面表现就是「结果页一直空着」。
+      const blob = await fetchArtifactBlob(String(url))
+      return JSON.parse(await blob.text()) as AnalysisResultData
     },
     enabled: Boolean(resultArtifact?.download_url),
   })
 
-  const openReport = () => {
+  const openReport = async () => {
     const url = report?.download_url
-    if (url) window.open(String(url), '_blank', 'noopener,noreferrer')
-    else setArtifactMessage('当前任务暂无原始报告产物')
+    if (!url) {
+      setArtifactMessage('当前任务暂无原始报告产物')
+      return
+    }
+    try {
+      const objectUrl = await artifactObjectUrl(String(url))
+      window.open(objectUrl, '_blank', 'noopener,noreferrer')
+      setArtifactMessage('报告已在新标签页打开')
+    } catch (error) {
+      setArtifactMessage(error instanceof Error ? error.message : '打开报告失败')
+    }
   }
-  const downloadReport = () => {
+  const downloadReport = async () => {
     const url = report?.download_url
     if (!url) {
       setArtifactMessage('当前任务暂无可下载报告')
       return
     }
-    const anchor = document.createElement('a')
-    anchor.href = String(url)
-    anchor.download = `${report?.kind ?? 'report'}.${String(report?.mime).includes('html') ? 'html' : 'md'}`
-    anchor.target = '_blank'
-    anchor.click()
-    setArtifactMessage('报告下载已开始')
+    try {
+      const objectUrl = await artifactObjectUrl(String(url))
+      const anchor = document.createElement('a')
+      anchor.href = objectUrl
+      anchor.download = `${report?.kind ?? 'report'}.${String(report?.mime).includes('html') ? 'html' : 'md'}`
+      anchor.click()
+      // 立刻回收会让下载中断，等浏览器把内容取走再释放。
+      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 10_000)
+      setArtifactMessage('报告下载已开始')
+    } catch (error) {
+      setArtifactMessage(error instanceof Error ? error.message : '下载报告失败')
+    }
   }
 
   const data = analysisQuery.data
@@ -97,6 +124,11 @@ export function ResultsPage() {
         : null
   const evidenceItems = data?.evidence ?? []
   const actions = data?.actions ?? []
+  // 指标可能全部为 null——模型没识别到任何行为标记时，指标就无法计算。
+  // 这种情况下必须说明原因，而不是只显示「暂无数据」让用户以为系统坏了。
+  const hasAnyMetric = [metrics.focus, metrics.interaction, metrics.participation].some(
+    value => value != null,
+  )
 
   return (
     <div className="page">
@@ -168,6 +200,13 @@ export function ResultsPage() {
               <BarMetric label="互动" value={metrics.interaction ?? null} color="amber" />
               <BarMetric label="任务参与" value={metrics.participation ?? null} color="green" />
             </div>
+            {!hasAnyMetric && (
+              <InfoBlock
+                title="本次没有可计算的指标"
+                text="模型在素材中识别到的行为标记（专注、低头、举手、讨论、分心）全部为 0，而指标需要行为计数作为输入，因此无法计算。常见原因是画面里缺少可辨识的课堂行为，或当前本地模型（0.8B）的行为识别能力不足。证据与报告产物本身是完整的，可在下方「关键发现」查看模型实际描述的内容。"
+                muted
+              />
+            )}
           </section>
         )}
 
@@ -187,7 +226,7 @@ export function ResultsPage() {
                   <IconExternal size={14} />
                 </span>
                 <div>
-                  <b>{item.observation ?? '未命名观察'}</b>
+                  <b>{item.fact ?? '未提供观察描述'}</b>
                   {item.evidence_id && <Citation id={String(item.evidence_id)} jobId={jobId} />}
                 </div>
               </div>

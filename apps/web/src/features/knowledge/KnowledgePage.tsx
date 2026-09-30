@@ -47,14 +47,12 @@ function formatSize(bytes: number): string {
 export function KnowledgePage() {
   const navigate = useNavigate()
   const location = useLocation()
-  const jobsQuery = useQuery({
-    queryKey: ['jobs'],
-    queryFn: listJobs,
-    enabled: !isMockApi,
-  })
+  // Mock 与生产两种模式都需要这个查询来决定默认任务，不能禁用。
+  const jobsQuery = useQuery({ queryKey: ['jobs'], queryFn: listJobs })
+  // Mock 模式下列表本身就返回演示任务，不必在这里写死 id——
+  // 写死的字符串会被打包器带进生产产物。
   const jobId =
-    new URLSearchParams(location.search).get('job_id') ??
-    (isMockApi ? 'job_8f21' : jobsQuery.data?.[0]?.id)
+    new URLSearchParams(location.search).get('job_id') ?? jobsQuery.data?.[0]?.id
   const assetsQuery = useQuery({
     queryKey: ['assets', jobId],
     queryFn: () => listAssets(jobId as string),

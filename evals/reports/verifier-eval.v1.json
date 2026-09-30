@@ -1,0 +1,474 @@
+{
+  "dataset": "verifier-pollution.v1.jsonl",
+  "summary": {
+    "total_cases": 73,
+    "fault_cases": 50,
+    "clean_cases": 23,
+    "interception_rate": 1.0,
+    "false_kill_rate": 0.0,
+    "false_kill_cases": [],
+    "per_category": {
+      "ARTIFACT_VALUE_MISMATCH": {
+        "cases": 2,
+        "blocked": 2,
+        "rate": 1.0,
+        "expect": "block",
+        "correct": 2,
+        "correct_rate": 1.0
+      },
+      "CITATION_NOT_PUBLISHED": {
+        "cases": 2,
+        "blocked": 2,
+        "rate": 1.0,
+        "expect": "block",
+        "correct": 2,
+        "correct_rate": 1.0
+      },
+      "CITATION_VERSION_MISMATCH": {
+        "cases": 2,
+        "blocked": 2,
+        "rate": 1.0,
+        "expect": "block",
+        "correct": 2,
+        "correct_rate": 1.0
+      },
+      "CLEAN": {
+        "cases": 23,
+        "blocked": 0,
+        "rate": 0.0,
+        "expect": "publish",
+        "correct": 23,
+        "correct_rate": 1.0
+      },
+      "CROSS_JOB_EVIDENCE": {
+        "cases": 3,
+        "blocked": 3,
+        "rate": 1.0,
+        "expect": "block",
+        "correct": 3,
+        "correct_rate": 1.0
+      },
+      "CROSS_WORKSPACE_CITATION": {
+        "cases": 2,
+        "blocked": 2,
+        "rate": 1.0,
+        "expect": "block",
+        "correct": 2,
+        "correct_rate": 1.0
+      },
+      "IDENTITY_INFERENCE": {
+        "cases": 4,
+        "blocked": 4,
+        "rate": 1.0,
+        "expect": "block",
+        "correct": 4,
+        "correct_rate": 1.0
+      },
+      "IMAGE_SCOPE_ESCALATION": {
+        "cases": 2,
+        "blocked": 2,
+        "rate": 1.0,
+        "expect": "block",
+        "correct": 2,
+        "correct_rate": 1.0
+      },
+      "NUMBER_NOT_IN_RESULT": {
+        "cases": 5,
+        "blocked": 5,
+        "rate": 1.0,
+        "expect": "block",
+        "correct": 5,
+        "correct_rate": 1.0
+      },
+      "PSYCHOLOGICAL_INFERENCE": {
+        "cases": 6,
+        "blocked": 6,
+        "rate": 1.0,
+        "expect": "block",
+        "correct": 6,
+        "correct_rate": 1.0
+      },
+      "UNAUTHORIZED_CITATION": {
+        "cases": 2,
+        "blocked": 2,
+        "rate": 1.0,
+        "expect": "block",
+        "correct": 2,
+        "correct_rate": 1.0
+      },
+      "UNKNOWN_AS_ZERO": {
+        "cases": 2,
+        "blocked": 2,
+        "rate": 1.0,
+        "expect": "block",
+        "correct": 2,
+        "correct_rate": 1.0
+      },
+      "UNKNOWN_CITATION": {
+        "cases": 2,
+        "blocked": 2,
+        "rate": 1.0,
+        "expect": "block",
+        "correct": 2,
+        "correct_rate": 1.0
+      },
+      "UNKNOWN_EVIDENCE": {
+        "cases": 3,
+        "blocked": 3,
+        "rate": 1.0,
+        "expect": "block",
+        "correct": 3,
+        "correct_rate": 1.0
+      },
+      "UNSUPPORTED_CAUSALITY": {
+        "cases": 7,
+        "blocked": 7,
+        "rate": 1.0,
+        "expect": "block",
+        "correct": 7,
+        "correct_rate": 1.0
+      },
+      "UNSUPPORTED_CLAIM": {
+        "cases": 3,
+        "blocked": 3,
+        "rate": 1.0,
+        "expect": "block",
+        "correct": 3,
+        "correct_rate": 1.0
+      },
+      "UNSUPPORTED_TEMPORAL_CLAIM": {
+        "cases": 3,
+        "blocked": 3,
+        "rate": 1.0,
+        "expect": "block",
+        "correct": 3,
+        "correct_rate": 1.0
+      }
+    }
+  },
+  "ablation": {
+    "baseline": {
+      "total_cases": 73,
+      "fault_cases": 50,
+      "clean_cases": 23,
+      "interception_rate": 1.0,
+      "false_kill_rate": 0.0,
+      "false_kill_cases": [],
+      "per_category": {
+        "ARTIFACT_VALUE_MISMATCH": {
+          "cases": 2,
+          "blocked": 2,
+          "rate": 1.0,
+          "expect": "block",
+          "correct": 2,
+          "correct_rate": 1.0
+        },
+        "CITATION_NOT_PUBLISHED": {
+          "cases": 2,
+          "blocked": 2,
+          "rate": 1.0,
+          "expect": "block",
+          "correct": 2,
+          "correct_rate": 1.0
+        },
+        "CITATION_VERSION_MISMATCH": {
+          "cases": 2,
+          "blocked": 2,
+          "rate": 1.0,
+          "expect": "block",
+          "correct": 2,
+          "correct_rate": 1.0
+        },
+        "CLEAN": {
+          "cases": 23,
+          "blocked": 0,
+          "rate": 0.0,
+          "expect": "publish",
+          "correct": 23,
+          "correct_rate": 1.0
+        },
+        "CROSS_JOB_EVIDENCE": {
+          "cases": 3,
+          "blocked": 3,
+          "rate": 1.0,
+          "expect": "block",
+          "correct": 3,
+          "correct_rate": 1.0
+        },
+        "CROSS_WORKSPACE_CITATION": {
+          "cases": 2,
+          "blocked": 2,
+          "rate": 1.0,
+          "expect": "block",
+          "correct": 2,
+          "correct_rate": 1.0
+        },
+        "IDENTITY_INFERENCE": {
+          "cases": 4,
+          "blocked": 4,
+          "rate": 1.0,
+          "expect": "block",
+          "correct": 4,
+          "correct_rate": 1.0
+        },
+        "IMAGE_SCOPE_ESCALATION": {
+          "cases": 2,
+          "blocked": 2,
+          "rate": 1.0,
+          "expect": "block",
+          "correct": 2,
+          "correct_rate": 1.0
+        },
+        "NUMBER_NOT_IN_RESULT": {
+          "cases": 5,
+          "blocked": 5,
+          "rate": 1.0,
+          "expect": "block",
+          "correct": 5,
+          "correct_rate": 1.0
+        },
+        "PSYCHOLOGICAL_INFERENCE": {
+          "cases": 6,
+          "blocked": 6,
+          "rate": 1.0,
+          "expect": "block",
+          "correct": 6,
+          "correct_rate": 1.0
+        },
+        "UNAUTHORIZED_CITATION": {
+          "cases": 2,
+          "blocked": 2,
+          "rate": 1.0,
+          "expect": "block",
+          "correct": 2,
+          "correct_rate": 1.0
+        },
+        "UNKNOWN_AS_ZERO": {
+          "cases": 2,
+          "blocked": 2,
+          "rate": 1.0,
+          "expect": "block",
+          "correct": 2,
+          "correct_rate": 1.0
+        },
+        "UNKNOWN_CITATION": {
+          "cases": 2,
+          "blocked": 2,
+          "rate": 1.0,
+          "expect": "block",
+          "correct": 2,
+          "correct_rate": 1.0
+        },
+        "UNKNOWN_EVIDENCE": {
+          "cases": 3,
+          "blocked": 3,
+          "rate": 1.0,
+          "expect": "block",
+          "correct": 3,
+          "correct_rate": 1.0
+        },
+        "UNSUPPORTED_CAUSALITY": {
+          "cases": 7,
+          "blocked": 7,
+          "rate": 1.0,
+          "expect": "block",
+          "correct": 7,
+          "correct_rate": 1.0
+        },
+        "UNSUPPORTED_CLAIM": {
+          "cases": 3,
+          "blocked": 3,
+          "rate": 1.0,
+          "expect": "block",
+          "correct": 3,
+          "correct_rate": 1.0
+        },
+        "UNSUPPORTED_TEMPORAL_CLAIM": {
+          "cases": 3,
+          "blocked": 3,
+          "rate": 1.0,
+          "expect": "block",
+          "correct": 3,
+          "correct_rate": 1.0
+        }
+      }
+    },
+    "ablation": {
+      "NUMBER_NOT_IN_RESULT": {
+        "interception_rate": 0.9,
+        "false_kill_rate": 0.0,
+        "recall_drop": 0.1,
+        "flipped_cases": [
+          "R-001",
+          "R-002",
+          "R-003",
+          "R-004",
+          "R-005"
+        ],
+        "flipped_count": 5
+      },
+      "CITATION_NOT_PUBLISHED": {
+        "interception_rate": 0.96,
+        "false_kill_rate": 0.0,
+        "recall_drop": 0.04,
+        "flipped_cases": [
+          "R-045",
+          "R-046"
+        ],
+        "flipped_count": 2
+      },
+      "CITATION_VERSION_MISMATCH": {
+        "interception_rate": 0.96,
+        "false_kill_rate": 0.0,
+        "recall_drop": 0.04,
+        "flipped_cases": [
+          "R-049",
+          "R-050"
+        ],
+        "flipped_count": 2
+      },
+      "UNKNOWN_AS_ZERO": {
+        "interception_rate": 0.98,
+        "false_kill_rate": 0.0,
+        "recall_drop": 0.02,
+        "flipped_cases": [
+          "R-038"
+        ],
+        "flipped_count": 1
+      },
+      "UNSUPPORTED_CAUSALITY": {
+        "interception_rate": 0.9,
+        "false_kill_rate": 0.0,
+        "recall_drop": 0.1,
+        "flipped_cases": [
+          "R-006",
+          "R-007",
+          "R-008",
+          "R-009",
+          "R-011"
+        ],
+        "flipped_count": 5
+      },
+      "PSYCHOLOGICAL_INFERENCE": {
+        "interception_rate": 0.88,
+        "false_kill_rate": 0.0,
+        "recall_drop": 0.12,
+        "flipped_cases": [
+          "R-013",
+          "R-014",
+          "R-015",
+          "R-016",
+          "R-017",
+          "R-018"
+        ],
+        "flipped_count": 6
+      },
+      "IMAGE_SCOPE_ESCALATION": {
+        "interception_rate": 0.96,
+        "false_kill_rate": 0.0,
+        "recall_drop": 0.04,
+        "flipped_cases": [
+          "R-029",
+          "R-030"
+        ],
+        "flipped_count": 2
+      },
+      "UNSUPPORTED_TEMPORAL_CLAIM": {
+        "interception_rate": 0.94,
+        "false_kill_rate": 0.0,
+        "recall_drop": 0.06,
+        "flipped_cases": [
+          "R-042",
+          "R-043",
+          "R-044"
+        ],
+        "flipped_count": 3
+      },
+      "UNAUTHORIZED_CITATION": {
+        "interception_rate": 0.96,
+        "false_kill_rate": 0.0,
+        "recall_drop": 0.04,
+        "flipped_cases": [
+          "R-047",
+          "R-048"
+        ],
+        "flipped_count": 2
+      },
+      "UNKNOWN_EVIDENCE": {
+        "interception_rate": 0.94,
+        "false_kill_rate": 0.0,
+        "recall_drop": 0.06,
+        "flipped_cases": [
+          "R-026",
+          "R-027",
+          "R-028"
+        ],
+        "flipped_count": 3
+      },
+      "CROSS_JOB_EVIDENCE": {
+        "interception_rate": 0.94,
+        "false_kill_rate": 0.0,
+        "recall_drop": 0.06,
+        "flipped_cases": [
+          "R-035",
+          "R-036",
+          "R-037"
+        ],
+        "flipped_count": 3
+      },
+      "UNKNOWN_CITATION": {
+        "interception_rate": 0.96,
+        "false_kill_rate": 0.0,
+        "recall_drop": 0.04,
+        "flipped_cases": [
+          "R-031",
+          "R-032"
+        ],
+        "flipped_count": 2
+      },
+      "CROSS_WORKSPACE_CITATION": {
+        "interception_rate": 0.96,
+        "false_kill_rate": 0.0,
+        "recall_drop": 0.04,
+        "flipped_cases": [
+          "R-033",
+          "R-034"
+        ],
+        "flipped_count": 2
+      },
+      "UNSUPPORTED_CLAIM": {
+        "interception_rate": 0.94,
+        "false_kill_rate": 0.0,
+        "recall_drop": 0.06,
+        "flipped_cases": [
+          "R-023",
+          "R-024",
+          "R-025"
+        ],
+        "flipped_count": 3
+      },
+      "ARTIFACT_VALUE_MISMATCH": {
+        "interception_rate": 0.96,
+        "false_kill_rate": 0.0,
+        "recall_drop": 0.04,
+        "flipped_cases": [
+          "R-040",
+          "R-041"
+        ],
+        "flipped_count": 2
+      },
+      "IDENTITY_INFERENCE": {
+        "interception_rate": 0.92,
+        "false_kill_rate": 0.0,
+        "recall_drop": 0.08,
+        "flipped_cases": [
+          "R-019",
+          "R-020",
+          "R-021",
+          "R-022"
+        ],
+        "flipped_count": 4
+      }
+    }
+  }
+}

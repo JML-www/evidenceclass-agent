@@ -43,3 +43,34 @@ the existing 30 hand-written records are never rewritten.
 `docs/evaluation/annotation-report-v1.md` records the inter-annotator agreement between two
 independent automated annotators. It reports Cohen's kappa and states plainly that neither
 annotator is a human, so a human double-annotation round is still outstanding.
+
+## `verifier-pollution.v1.jsonl` — 结论校验门污染集
+
+这是**校验门（ClaimVerifier）专用**的判定集，与上面的感知/检索集不同：它不评估模型质量，
+只测「给定一个结论，门是否作出正确判定」。每条记录对应一次 `verify_answer` 调用：
+
+| 字段 | 含义 |
+| --- | --- |
+| `category` | 期望触发的检查码；`CLEAN` 表示应当发布 |
+| `expect` | `block` 或 `publish` |
+| `fake_evidence` | 声明引用了不属于本任务的证据 ID |
+| `used_evidence_job` | `foreign` 表示证据属于另一个任务（测跨任务检查） |
+| `citation_ids` | 模型**声明**引用的知识标识 |
+| `citation_workspaces` | 标识→归属工作空间。**出现该键即表示存在注册表**：不在其中的标识即「未知」 |
+| `citation_status` | 标识→生命周期状态（`PUBLISHED` / `DRAFT` / `SUPERSEDED`…） |
+| `citation_authorizations` | 标识→授权状态（独立于发布状态） |
+| `evidence_timestamps_ms` | 标识→全局毫秒时间戳；哨兵值 `-1` 表示该证据**没有**时间戳 |
+| `uniform_timestamp_ms` | 给所有证据同一个时间戳 |
+
+运行与复算：
+
+```bash
+.venv/Scripts/python.exe evals/run_verifier_eval.py --ablation
+```
+
+产出 `evals/reports/verifier-eval.v1.{json,md}`，含总体拦截率/误杀率、逐类拦截率、
+以及**逐检查消融表**（关闭某条检查后判定变错的用例清单，用于证明每条检查都被真实触发）。
+
+> 边界：本集全部为**合成草稿**，未经人工逐条裁定。它证明的是「门的判定逻辑按设计执行」，
+> 不是「门对人类真实课堂结论的判定质量」。后者需要独立双人标注集（见
+> `docs/planning/03-ei-paper-roadmap.md` §三）。

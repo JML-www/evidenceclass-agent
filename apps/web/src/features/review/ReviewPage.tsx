@@ -1,6 +1,6 @@
 import React from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { decideReview, listReviewItems } from '../../api/client'
+import { decideReview, fetchJobFrame, listReviewItems } from '../../api/client'
 import type { ReviewItem } from '../../types'
 import { EmptyState, KeyValue, LoadingState, PageHeader } from '../../components'
 import {
@@ -32,6 +32,30 @@ export function ReviewPage() {
       return sortDescending ? right.localeCompare(left) : left.localeCompare(right)
     })
   const current = items[selected] ?? items[0]
+
+  // 复核必须看到当时的画面才有意义：用复核项所属任务取源素材的画面。
+  const [reviewFrameUrl, setReviewFrameUrl] = React.useState<string | null>(null)
+  React.useEffect(() => {
+    const jobId = current?.job_id
+    if (!jobId) {
+      setReviewFrameUrl(null)
+      return
+    }
+    let objectUrl: string | null = null
+    let cancelled = false
+    void fetchJobFrame(jobId, 0).then(url => {
+      if (cancelled) {
+        if (url) URL.revokeObjectURL(url)
+        return
+      }
+      objectUrl = url
+      setReviewFrameUrl(url)
+    })
+    return () => {
+      cancelled = true
+      if (objectUrl) URL.revokeObjectURL(objectUrl)
+    }
+  }, [current?.review_id, current?.job_id])
 
   React.useEffect(() => {
     if (selected >= items.length) setSelected(0)
@@ -127,25 +151,23 @@ export function ReviewPage() {
 
           <section className="panel review-media">
             <div className="media-frame tall">
-              <div className="frame-overlay">
-                视频上下文 · {read(current, 'time', '未知时间')}
-              </div>
-              <div className="media-placeholder">
-                <IconVideo size={26} />
-                <span>视频上下文占位 · 仅用于人工对照</span>
-              </div>
-              <div className="video-controls">
-                <IconPlay size={14} />
-                <div className="progress-track">
-                  <span style={{ width: '38%' }} />
+              <div className="frame-overlay">素材画面 · 复核对照</div>
+              {reviewFrameUrl ? (
+                <img
+                  className="frame-image"
+                  src={reviewFrameUrl}
+                  alt="复核项对应素材的画面"
+                />
+              ) : (
+                <div className="media-placeholder">
+                  <IconVideo size={26} />
+                  <span>该任务暂无可读取的素材画面</span>
                 </div>
-                <span>{read(current, 'time', '未知时间')} / 18:32</span>
-              </div>
+              )}
             </div>
             <div className="context-strip">
-              <span>前 10 秒</span>
-              <span className="current-context">当前证据</span>
-              <span>后 10 秒</span>
+              <span>关联证据 {current.evidence_ids.length} 条</span>
+              <span className="current-context">当前复核项</span>
             </div>
           </section>
 

@@ -1,21 +1,57 @@
 import React from 'react'
 import { Link, Navigate, Outlet, useLocation, useNavigate } from 'react-router-dom'
-import { isMockApi } from '../api/client'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
-  IconBell,
+  UNAUTHORIZED_EVENT,
+  clearSession,
+  createWorkspace,
+  currentWorkspaceId,
+  getMe,
+  isMockApi,
+  listJobs,
+  listWorkspaces,
+  resetWorkspaceScopedState,
+  setCurrentWorkspace,
+} from '../api/client'
+import {
+  IconCheck,
   IconChevronDown,
-  IconExternal,
+  IconChevronRight,
   IconMenu,
   IconMoon,
+  IconNew,
+  IconRefresh,
   IconSun,
 } from '../components/icons'
-import { breadcrumbTitle, navGroups, navItems } from '../lib/constants'
+import {
+  POLL_INTERVAL,
+  isLiveStatus,
+  relativeTime,
+  shouldPoll,
+  shortId,
+  statusText,
+  statusTone,
+  toolItems,
+  workspacePath,
+} from '../lib/constants'
 
+/**
+ * 应用外壳：左侧「新建 + 任务列表 + 工具区」，右侧当前内容。
+ *
+ * 与旧版的区别：旧版是九个平级后台页（任务中心 / 新建 / Agent Run / 证据 /
+ * 复核 / 结果 / 知识库 / 评测 / 设置），用户要来回跳；现在以任务为中心——
+ * 侧栏直接列出任务，选中后进入该任务的工作台，跨页签切换而不离开上下文。
+ */
 export function AppShell() {
   const location = useLocation()
   const navigate = useNavigate()
-  const [menuOpen, setMenuOpen] = React.useState<'notifications' | 'profile' | null>(null)
-  const [navOpen, setNavOpen] = React.useState(false)
+  const queryClient = useQueryClient()
+  const [railOpen, setRailOpen] = React.useState(false)
+  const [accountOpen, setAccountOpen] = React.useState(false)
+  const [creatingWorkspace, setCreatingWorkspace] = React.useState(false)
+  const [workspaceDraft, setWorkspaceDraft] = React.useState('')
+  const [workspacePending, setWorkspacePending] = React.useState(false)
+  const [menuMessage, setMenuMessage] = React.useState('')
   const [theme, setTheme] = React.useState<'dark' | 'light' | null>(() => {
     const stored = window.localStorage.getItem('evidenceclass.theme')
     return stored === 'dark' || stored === 'light' ? stored : null
@@ -26,21 +62,76 @@ export function AppShell() {
     else document.documentElement.removeAttribute('data-theme')
   }, [theme])
 
+  // 没有令牌时一个请求都不要发：否则会在跳转登录页之前先打两发 401，
+  // 日志里全是噪音，也让"未登录为什么在请求"难以解释。
+  const token = window.localStorage.getItem('evidenceclass.access_token')
+  const authed = isMockApi || Boolean(token)
+
+  const meQuery = useQuery({
+    queryKey: ['me'],
+    queryFn: getMe,
+    enabled: !isMockApi && authed,
+    staleTime: 5 * 60_000,
+  })
+  // 工作空间列表：切换器要列出当前账号能进的全部空间。
+  const workspacesQuery = useQuery({
+    queryKey: ['workspaces'],
+    queryFn: listWorkspaces,
+    enabled: authed,
+    staleTime: 60_000,
+  })
+  const workspaces = workspacesQuery.data ?? []
+  const activeWorkspaceId = currentWorkspaceId() ?? meQuery.data?.workspace_id ?? ''
+  const workspaceName =
+    workspaces.find(item => item.workspace_id === activeWorkspaceId)?.name ??
+    meQuery.data?.workspace_name?.trim() ??
+    '我的工作区'
+  const accountLabel = meQuery.data?.email ?? '未登录'
+  const identityInitial = workspaceName.trim().charAt(0).toUpperCase() || 'U'
+
+  // 侧栏任务列表：有任务在跑时轮询，跑完自动停。节奏刻意比当前任务的
+  // 轮询慢一半——它只负责一行状态文字，没必要跟着 5 秒一跳。
+  // 无实时推送可用时才轮询；标签页在后台时挂起，切回前台由 React Query 补取。
+  const jobsQuery = useQuery({
+    queryKey: ['jobs'],
+    queryFn: listJobs,
+    enabled: authed,
+    refetchInterval: query => {
+      if (isMockApi) return false
+      return (query.state.data ?? []).some(job => isLiveStatus(job.status))
+        ? shouldPoll(POLL_INTERVAL.jobList)
+        : false
+    },
+    refetchIntervalInBackground: false,
+  })
+  const jobs = jobsQuery.data ?? []
+
+  // 当前任务 id 从地址推断，供侧栏高亮用。
+  const activeJobId = React.useMemo(() => {
+    const match = /^\/(?:t|runs)\/([^/?#]+)/.exec(location.pathname)
+    return match ? decodeURIComponent(match[1]) : null
+  }, [location.pathname])
+
+  const inWorkspace = location.pathname.startsWith('/t/')
+
+  React.useEffect(() => {
+    if (window.innerWidth > 1024) setRailOpen(false)
+  }, [location.pathname])
+
   React.useEffect(() => {
     const onResize = () => {
-      if (window.innerWidth > 1024) setNavOpen(false)
+      if (window.innerWidth > 1024) setRailOpen(false)
     }
     window.addEventListener('resize', onResize)
     return () => window.removeEventListener('resize', onResize)
   }, [])
 
-  // 点击空白处关闭顶栏下拉。
   React.useEffect(() => {
-    if (!menuOpen) return
-    const close = () => setMenuOpen(null)
+    if (!accountOpen) return
+    const close = () => setAccountOpen(false)
     window.addEventListener('click', close)
     return () => window.removeEventListener('click', close)
-  }, [menuOpen])
+  }, [accountOpen])
 
   const isDark = theme
     ? theme === 'dark'
@@ -53,169 +144,281 @@ export function AppShell() {
     setTheme(next)
   }
 
-  // 路由守卫：真实 API 模式下未登录则跳转到登录页。
-  const token = window.localStorage.getItem('evidenceclass.access_token')
-  if (!isMockApi && !token) return <Navigate to="/login" replace />
+  // 令牌被后端拒绝时（换密钥 / 换库 / 工作区被删）统一回到登录页，
+  // 而不是让每个按钮都静默失败。
+  React.useEffect(() => {
+    const onUnauthorized = () => navigate('/login', { replace: true })
+    window.addEventListener(UNAUTHORIZED_EVENT, onUnauthorized)
+    return () => window.removeEventListener(UNAUTHORIZED_EVENT, onUnauthorized)
+  }, [navigate])
+
+  if (!authed) return <Navigate to="/login" replace />
 
   const logout = () => {
-    window.localStorage.removeItem('evidenceclass.access_token')
-    window.localStorage.removeItem('evidenceclass.workspace_id')
-    setMenuOpen(null)
-    if (!isMockApi) navigate('/login')
+    // 先清本地会话（含工作区相关的游标与缓存键），再清内存里的查询缓存，
+    // 最后硬跳登录页——软跳转会把上一个账号的组件状态留在内存里。
+    clearSession()
+    queryClient.clear()
+    setAccountOpen(false)
+    if (isMockApi) {
+      navigate('/login')
+      return
+    }
+    window.location.assign('/login')
   }
 
-  const currentTitle = breadcrumbTitle(location.pathname)
+  const switchWorkspace = (workspaceId: string) => {
+    if (workspaceId === activeWorkspaceId) {
+      setAccountOpen(false)
+      return
+    }
+    setCurrentWorkspace(workspaceId)
+    // 换了工作空间就该重新取数：任务列表、成员、策略全部按工作空间隔离。
+    resetWorkspaceScopedState()
+    queryClient.clear()
+    setAccountOpen(false)
+    navigate('/jobs')
+  }
 
-  const isActive = (to: string, match?: string) =>
-    location.pathname === to || (match ? location.pathname.startsWith(match) : false)
+  const submitWorkspace = async () => {
+    const name = workspaceDraft.trim()
+    if (!name) {
+      setMenuMessage('请填写工作空间名称')
+      return
+    }
+    setWorkspacePending(true)
+    setMenuMessage('')
+    try {
+      const created = await createWorkspace(name)
+      await workspacesQuery.refetch()
+      setCreatingWorkspace(false)
+      switchWorkspace(created.workspace_id)
+    } catch (error) {
+      setMenuMessage(error instanceof Error ? error.message : '创建失败')
+    } finally {
+      setWorkspacePending(false)
+    }
+  }
 
   return (
-    <div className={navOpen ? 'app-shell nav-open' : 'app-shell'}>
-      <aside className="sidebar">
-        <div className="brand">
-          <span className="brand-mark">灵</span>
-          <span>
+    <div className={railOpen ? 'agent-shell rail-open' : 'agent-shell'}>
+      <aside className="agent-rail">
+        <div className="agent-rail-head">
+          <span className="agent-brand-mark">灵</span>
+          <span style={{ flex: '1 1 auto', minWidth: 0 }}>
             <b>灵眸智课</b>
             <small>EvidenceClass Agent</small>
           </span>
         </div>
 
-        <div className="workspace-switcher">
-          <span className="avatar">王</span>
-          <span>
-            <b>王子豪的工作区</b>
-            <small>个人项目</small>
-          </span>
-          <IconChevronDown size={14} className="chevron" />
-        </div>
+        <Link className="agent-cta" to="/new">
+          <IconNew size={16} />
+          新建分析
+        </Link>
 
-        <nav aria-label="主导航">
-          {navGroups.map(group => (
-            <React.Fragment key={group}>
-              <div className="nav-group-label">{group}</div>
-              {navItems
-                .filter(item => item.group === group)
-                .map(item => {
-                  const Icon = item.icon
-                  const active = isActive(item.to, item.match)
-                  return (
-                    <Link
-                      key={item.to}
-                      to={item.to}
-                      aria-current={active ? 'page' : undefined}
-                      className={active ? 'nav-item active' : 'nav-item'}
-                      onClick={() => setNavOpen(false)}
-                    >
-                      <span className="nav-icon">
-                        <Icon size={17} />
-                      </span>
-                      {item.label}
-                    </Link>
-                  )
-                })}
-            </React.Fragment>
-          ))}
-        </nav>
-
-        <div className="sidebar-bottom">
-          <div className="system-status">
-            <span className="status-dot" /> API 与 Worker <span className="status-ok">正常</span>
-          </div>
-          <a
-            href="https://github.com/JML-www/evidenceclass-agent"
-            target="_blank"
-            rel="noreferrer"
-            className="help-link"
-          >
-            <span className="inline">
-              文档与帮助 <IconExternal size={13} />
-            </span>
-          </a>
-        </div>
-      </aside>
-
-      {navOpen && (
-        <div
-          className="sidebar-overlay"
-          aria-hidden="true"
-          onClick={() => setNavOpen(false)}
-        />
-      )}
-
-      <main className="main-content">
-        <header className="topbar">
-          <div className="inline">
+        <div className="agent-rail-label">
+          <span>任务</span>
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
             <button
-              className="menu-button"
-              aria-label="切换导航"
-              aria-expanded={navOpen}
-              onClick={() => setNavOpen(value => !value)}
+              aria-label="刷新任务列表"
+              onClick={() => jobsQuery.refetch()}
+              title="刷新"
             >
-              <IconMenu />
+              <IconRefresh size={13} />
             </button>
-            <span className="topbar-title">{currentTitle}</span>
-          </div>
+            <Link to="/jobs" style={{ color: 'inherit', textDecoration: 'none' }}>
+              全部
+            </Link>
+          </span>
+        </div>
 
-          <div className="top-actions">
+        <div className="agent-rail-scroll">
+          {jobs.length === 0 ? (
+            <p className="agent-rail-empty">
+              {jobsQuery.isLoading
+                ? '正在载入任务…'
+                : '还没有任务。点上面的「新建分析」上传一份课堂素材。'}
+            </p>
+          ) : (
+            jobs.slice(0, 20).map(job => (
+              <button
+                key={job.id}
+                className={job.id === activeJobId ? 'agent-job is-active' : 'agent-job'}
+                onClick={() => navigate(workspacePath(job.id, 'run'))}
+                title={job.title}
+              >
+                <span className={`agent-job-dot tone-${statusTone[job.status]}`} />
+                <span className="agent-job-text">
+                  <b>{job.title || shortId(job.id)}</b>
+                  <small>
+                    {statusText[job.status]} · {relativeTime(job.createdAt)}
+                  </small>
+                </span>
+                <IconChevronRight size={13} />
+              </button>
+            ))
+          )}
+        </div>
+
+        <div className="agent-rail-foot">
+          {toolItems.map(item => {
+            const Icon = item.icon
+            const active = location.pathname.startsWith(item.to)
+            return (
+              <Link
+                key={item.to}
+                to={item.to}
+                className={active ? 'agent-tool is-active' : 'agent-tool'}
+              >
+                <Icon size={16} />
+                {item.label}
+              </Link>
+            )
+          })}
+
+          <div style={{ display: 'flex', gap: 6, padding: '8px 10px 0' }}>
             <button
-              className="icon-button"
+              className="agent-icon-button"
               aria-label={isDark ? '切换到浅色主题' : '切换到深色主题'}
               onClick={toggleTheme}
             >
-              {isDark ? <IconSun size={17} /> : <IconMoon size={17} />}
+              {isDark ? <IconSun size={16} /> : <IconMoon size={16} />}
             </button>
-
-            <div className="top-action-wrap">
-              <button
-                className="icon-button"
-                aria-label="通知"
-                aria-expanded={menuOpen === 'notifications'}
-                onClick={event => {
-                  event.stopPropagation()
-                  setMenuOpen(value => (value === 'notifications' ? null : 'notifications'))
-                }}
-              >
-                <IconBell size={17} />
-                <span className="notification-dot" />
-              </button>
-              {menuOpen === 'notifications' && (
-                <div className="popover" onClick={event => event.stopPropagation()}>
-                  <b>通知</b>
-                  <p>暂无未读通知</p>
-                </div>
-              )}
-            </div>
-
-            <div className="top-action-wrap">
-              <button
-                className="profile-button"
-                aria-expanded={menuOpen === 'profile'}
-                onClick={event => {
-                  event.stopPropagation()
-                  setMenuOpen(value => (value === 'profile' ? null : 'profile'))
-                }}
-              >
-                <span className="avatar small">王</span>
-                <span>王子豪</span>
-                <IconChevronDown size={14} className="chevron" />
-              </button>
-              {menuOpen === 'profile' && (
-                <div
-                  className="popover profile-popover"
-                  onClick={event => event.stopPropagation()}
-                >
-                  <span>个人项目</span>
-                  <button className="text-button" onClick={logout}>
-                    退出登录
-                  </button>
-                </div>
-              )}
-            </div>
           </div>
-        </header>
 
+          <div style={{ position: 'relative' }}>
+            <button
+              className={accountOpen ? 'agent-account is-open' : 'agent-account'}
+              aria-expanded={accountOpen}
+              // 这一行原本长得像普通页脚，没人知道它能点。提示词 + 箭头一起用，
+              // 让「换工作空间 / 退出登录」在这里是可发现的。
+              title="账号与工作空间：切换、新建或退出登录"
+              onClick={event => {
+                event.stopPropagation()
+                setAccountOpen(value => !value)
+              }}
+            >
+              <span className="agent-avatar">{identityInitial}</span>
+              <span className="agent-account-text">
+                <b>{workspaceName}</b>
+                <small>{accountLabel}</small>
+              </span>
+              <span className="agent-account-caret" aria-hidden="true">
+                <IconChevronDown size={14} />
+              </span>
+            </button>
+            {accountOpen && (
+              <div
+                className="popover agent-menu"
+                style={{ left: 10, right: 10, bottom: '100%' }}
+                onClick={event => event.stopPropagation()}
+              >
+                <div className="agent-menu-head">
+                  <b>{accountLabel}</b>
+                  <small>已登录</small>
+                </div>
+
+                <div className="agent-menu-label">工作空间</div>
+                <div className="agent-menu-list">
+                  {workspaces.map(item => (
+                    <button
+                      key={item.workspace_id}
+                      className={
+                        item.workspace_id === activeWorkspaceId
+                          ? 'agent-menu-item is-active'
+                          : 'agent-menu-item'
+                      }
+                      onClick={() => switchWorkspace(item.workspace_id)}
+                    >
+                      <span className="agent-menu-item-main">
+                        <b>{item.name}</b>
+                        <small>{roleText(item.role)}</small>
+                      </span>
+                      {item.workspace_id === activeWorkspaceId && (
+                        <IconCheck size={14} />
+                      )}
+                    </button>
+                  ))}
+                </div>
+
+                {creatingWorkspace ? (
+                  <form
+                    className="agent-menu-create"
+                    onSubmit={event => {
+                      event.preventDefault()
+                      void submitWorkspace()
+                    }}
+                  >
+                    <input
+                      autoFocus
+                      value={workspaceDraft}
+                      maxLength={160}
+                      placeholder="新工作空间名称"
+                      onChange={event => setWorkspaceDraft(event.target.value)}
+                    />
+                    <button type="submit" className="text-button" disabled={workspacePending}>
+                      {workspacePending ? '创建中…' : '创建'}
+                    </button>
+                  </form>
+                ) : (
+                  <button
+                    className="text-button"
+                    onClick={() => {
+                      setCreatingWorkspace(true)
+                      setWorkspaceDraft('')
+                      setMenuMessage('')
+                    }}
+                  >
+                    <IconNew size={14} />
+                    新建工作空间
+                  </button>
+                )}
+
+                {menuMessage && <p className="agent-menu-message">{menuMessage}</p>}
+
+                <button className="text-button danger" onClick={logout}>
+                  退出登录
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      </aside>
+
+      {railOpen && (
+        <div
+          className="agent-overlay"
+          aria-hidden="true"
+          onClick={() => setRailOpen(false)}
+        />
+      )}
+
+      <main className="agent-main">
+        {!inWorkspace && (
+          <div className="agent-toolbar">
+            <button
+              className="agent-icon-button agent-menu-button"
+              aria-label="切换导航"
+              aria-expanded={railOpen}
+              onClick={() => setRailOpen(value => !value)}
+            >
+              <IconMenu />
+            </button>
+          </div>
+        )}
         <Outlet />
       </main>
     </div>
   )
+}
+
+/** 角色代码 → 中文说明，界面上不出现 OWNER/VIEWER 这种原始枚举。 */
+function roleText(role: string): string {
+  const table: Record<string, string> = {
+    OWNER: '所有者',
+    ANALYST: '分析员',
+    REVIEWER: '复核员',
+    VIEWER: '只读',
+  }
+  return table[role.toUpperCase()] ?? role
 }

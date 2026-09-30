@@ -1388,6 +1388,68 @@ tbody tr:last-child td {
   color: var(--text-secondary);
   font-size: var(--font-xs);
 }
+/* 失败卡片：错误码 + 类别 + 阶段一行排开，下面是原因与处置动作。 */
+.run-error-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+.run-error-tag {
+  padding: 1px 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  color: var(--text-secondary);
+  font-size: var(--font-xs);
+  font-weight: 500;
+}
+.run-error-note {
+  margin-top: var(--space-2);
+}
+.run-error .primary-button {
+  margin-top: var(--space-3);
+}
+/* 非失败态下的历史失败说明：只是背景信息，不引导点击，因此用中性色。 */
+.run-error-stale {
+  border-color: var(--border-strong);
+  background: var(--surface-subtle);
+  color: var(--text-secondary);
+}
+.run-error-stale b {
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+/* 自动重试提示：中性信息色，说明「系统在处理」，不需要用户做任何事。 */
+.run-retry-note {
+  margin: var(--space-4) var(--space-5) 0;
+  padding: var(--space-3);
+  border: 1px solid var(--info-border);
+  border-radius: var(--radius-md);
+  background: var(--info-subtle);
+  color: var(--info);
+  font-size: var(--font-sm);
+}
+.run-retry-note p {
+  margin-top: 4px;
+  color: var(--text-secondary);
+  font-size: var(--font-xs);
+}
+.run-error-detail {
+  margin-top: var(--space-2);
+  color: var(--text-tertiary);
+  font-size: var(--font-xs);
+}
+.run-error-detail pre {
+  margin-top: 4px;
+  padding: var(--space-2);
+  overflow-x: auto;
+  border-radius: var(--radius-sm);
+  background: var(--surface-inset);
+  color: var(--text-secondary);
+  font-size: var(--font-xs);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
 
 /* 证据浏览器 */
 .evidence-layout {
@@ -1501,6 +1563,15 @@ tbody tr:last-child td {
   overflow: hidden;
   border-radius: var(--radius-lg);
   background: var(--surface-subtle);
+}
+
+/* 证据与复核里的真实素材画面：等比铺满容器，不拉伸不变形。 */
+.frame-image {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  background: var(--surface-inset);
 }
 .media-frame.tall {
   height: 405px;
@@ -1949,6 +2020,34 @@ tbody tr:last-child td {
   margin-top: 4px;
   white-space: pre-wrap;
 }
+/* 任务完成后的结果入口：比普通提示更醒目，并直接给出下一步按钮。 */
+.result-callout {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-5);
+  margin-bottom: var(--space-4);
+  padding: var(--space-4) var(--space-5);
+  border: 1px solid var(--success-border);
+  border-radius: var(--radius-lg);
+  background: var(--success-subtle);
+}
+.result-callout-text b {
+  display: block;
+  color: var(--success);
+  font-size: var(--font-md);
+}
+.result-callout-text p {
+  margin: 4px 0 0;
+  color: var(--text-secondary);
+  font-size: var(--font-sm);
+}
+@media (max-width: 720px) {
+  .result-callout {
+    flex-direction: column;
+    align-items: stretch;
+  }
+}
 .success-note {
   margin-bottom: var(--space-4);
   padding: var(--space-3);
@@ -1970,6 +2069,109 @@ tbody tr:last-child td {
 .settings-section {
   padding: var(--space-5);
   margin-bottom: var(--space-4);
+}
+
+/* 成员与权限（阶段 13.1） */
+.muted-line {
+  color: var(--text-secondary);
+  font-size: var(--font-sm);
+  margin: 0 0 var(--space-3);
+}
+
+/* 模型选择 */
+.model-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+  margin: var(--space-4) 0 var(--space-2);
+}
+.member-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-3) 0;
+  border-bottom: 1px solid var(--border);
+}
+.member-row:last-of-type {
+  border-bottom: 0;
+}
+.member-email {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-primary);
+  font-size: var(--font-sm);
+}
+.member-role,
+.text-input {
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-inset);
+  color: var(--text-primary);
+  font-size: var(--font-sm);
+}
+.member-invite {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  margin-top: var(--space-4);
+}
+.member-invite .text-input {
+  flex: 1 1 auto;
+}
+.role-hints {
+  display: grid;
+  gap: 4px;
+  margin-top: var(--space-4);
+}
+.role-hint {
+  display: flex;
+  gap: var(--space-3);
+  color: var(--text-secondary);
+  font-size: var(--font-xs);
+}
+.role-hint b {
+  min-width: 56px;
+  color: var(--text-primary);
+}
+
+/* 数据出境策略（阶段 13.5） */
+.policy-options {
+  display: grid;
+  gap: var(--space-2);
+}
+.policy-option {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-3);
+  padding: var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  cursor: pointer;
+}
+.policy-option.selected {
+  border-color: var(--accent-border);
+  background: var(--accent-subtle);
+}
+.policy-option input {
+  margin-top: 3px;
+}
+.policy-option span {
+  display: grid;
+  gap: 2px;
+}
+.policy-option b {
+  color: var(--text-primary);
+  font-size: var(--font-sm);
+}
+.policy-option em {
+  color: var(--text-secondary);
+  font-size: var(--font-xs);
+  font-style: normal;
 }
 .eval-section h2,
 .settings-section h3 {

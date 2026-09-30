@@ -19,6 +19,28 @@ class StoredObject:
     content_type: str
 
 
+def validate_object_key(key: str) -> str:
+    """拒绝会逃出命名空间的对象键——纵深防御。
+
+    目前所有 key 都由服务端用 uuid 生成、不含用户输入，因此上传链路本身没有
+    路径穿越面。但只要将来有人把用户文件名接进 key，或者换成基于文件系统的
+    后端，``..`` 与绝对路径就会立刻变成漏洞。在写入入口统一拦住，可以让这类
+    改动的风险在最早的位置暴露，而不是等到线上。
+    """
+
+    if not isinstance(key, str) or not key.strip():
+        raise ValueError("object key must be a non-empty string")
+    normalized = key.replace("\\", "/")
+    if normalized.startswith("/") or (len(normalized) > 1 and normalized[1] == ":"):
+        raise ValueError("object key must be relative")
+    segments = normalized.split("/")
+    if any(segment in (".", "..") for segment in segments):
+        raise ValueError("object key must not contain '.' or '..' segments")
+    if any(not segment for segment in segments):
+        raise ValueError("object key must not contain empty segments")
+    return key
+
+
 class ObjectStore(Protocol):
     def ensure_bucket(self) -> None: ...
 
@@ -84,6 +106,7 @@ class MinioObjectStore:
             response.release_conn()
 
     def put(self, key: str, data: bytes, content_type: str) -> None:
+        validate_object_key(key)
         self._client.put_object(
             self._bucket,
             key,
@@ -93,6 +116,8 @@ class MinioObjectStore:
         )
 
     def copy(self, source_key: str, destination_key: str) -> None:
+        validate_object_key(source_key)
+        validate_object_key(destination_key)
         self._client.copy_object(
             self._bucket,
             destination_key,
@@ -137,10 +162,13 @@ class InMemoryObjectStore:
             return self._objects[key][0]
 
     def put(self, key: str, data: bytes, content_type: str) -> None:
+        validate_object_key(key)
         with self._lock:
             self._objects[key] = (bytes(data), content_type)
 
     def copy(self, source_key: str, destination_key: str) -> None:
+        validate_object_key(source_key)
+        validate_object_key(destination_key)
         with self._lock:
             self._objects[destination_key] = self._objects[source_key]
 

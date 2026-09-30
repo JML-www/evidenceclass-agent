@@ -126,6 +126,25 @@ class ObjectStorageService:
             expires_at=datetime.now(timezone.utc) + expires,
         )
 
+    def write_upload_object(
+        self,
+        *,
+        workspace_id: UUID,
+        job_id: UUID,
+        key: str,
+        data: bytes,
+        content_type: str,
+    ) -> None:
+        """由 API 进程直接把上传字节写进存储。
+
+        对象存储是 MinIO 时，字节走预签名地址直传、不经过 API；使用进程内
+        存储（本地零依赖模式）时没有可直传的地址，改由这个入口落盘，
+        保证没有对象存储服务时上传链路依然完整。
+        """
+
+        self._require_job(workspace_id, job_id)
+        self._store.put(key, data, content_type)
+
     def complete_upload(
         self,
         ticket: UploadTicket,

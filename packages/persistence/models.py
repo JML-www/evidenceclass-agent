@@ -75,6 +75,68 @@ class WorkspaceMember(Base):
     )
 
 
+class WorkspacePolicy(Base):
+    """工作区级策略（模型出境 + 模型选择）。
+
+    单独建表而不是往 ``workspaces`` 加列：策略种类之后可能增加，
+    而 workspaces 是热表，不想为每类策略改一次表结构。
+    """
+
+    __tablename__ = "workspace_policies"
+
+    workspace_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("workspaces.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    #: 该工作区**显式**设置的出境策略；NULL 表示「未设置，跟随部署默认」。
+    #:
+    #: 刻意可空且无 server_default，理由与下面的 ``chat_model`` 相同，而且这里
+    #: 踩过坑：原本写死 ``server_default="local_only"``，于是「库里是 local_only」
+    #: 既可能是用户真的选了最严格档，也可能只是建行时抄了默认值——两者不可区分。
+    #: 后果是部署级环境变量 ``EVIDENCECLASS_EGRESS_POLICY`` 永远被这份「看起来
+    #: 是用户选择、其实是默认值」的数据盖掉，成了死配置：服务端明明放开了，
+    #: 任务却仍在 EGRESS_DENIED 上失败。
+    #:
+    #: 因此：**默认值属于代码，不属于数据。** 未设置就是 NULL。
+    egress_policy: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    #: 该工作区选用的文本模型 ID（见 packages/model_gateway/catalog.py）。
+    #:
+    #: 刻意**可空且无默认值**：NULL 表示「未选择，用目录里的默认值」。
+    #: 若在这里写死一个默认模型 ID，那么以后更换默认模型就要写一次数据迁移，
+    #: 而且已经建好的工作区会永远停在旧默认上——默认值属于代码，不属于数据。
+    chat_model: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    #: 该工作区选用的视觉模型 ID。必须与文本模型分开：
+    #: 课堂画面观察需要能读图的模型，而纯文本模型做不到。
+    vision_model: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
+
+
+class DeletionAudit(IdTimestampMixin, Base):
+    """删除审计记录（阶段 13.3）。
+
+    刻意**不设外键**：任务与工作区被物理清理之后，这条记录仍然要保留，
+    否则「删过什么、谁删的、清理到哪一步」就无从追溯。
+    """
+
+    __tablename__ = "deletion_audits"
+    __table_args__ = (Index("ix_deletion_audits_workspace_job", "workspace_id", "job_id"),)
+
+    workspace_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    job_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    actor_user_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    reason: Mapped[str] = mapped_column(
+        String(255), nullable=False, server_default="user_request"
+    )
+    purge_after: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    surfaces: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+
+
 class AnalysisJob(IdTimestampMixin, Base):
     __tablename__ = "analysis_jobs"
     __table_args__ = (
@@ -92,6 +154,19 @@ class AnalysisJob(IdTimestampMixin, Base):
     request_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
     error_code: Mapped[str | None] = mapped_column(String(64))
     error_message: Mapped[str | None] = mapped_column(Text)
+    # 失败的结构化描述。只存一个字符串的话，界面无法区分「素材有问题」和
+    # 「数据库结构过期」——只能对所有错误显示同一句猜测，用户就会一直重复
+    # 同一个无效动作。下面几列由 packages/observability/reliability.py 的
+    # 失败目录统一产出，界面据此渲染，不再自行发明处置方式。
+    error_category: Mapped[str | None] = mapped_column(String(32))
+    error_retryable: Mapped[bool | None] = mapped_column(Boolean)
+    error_action: Mapped[str | None] = mapped_column(String(32))
+    error_hint: Mapped[str | None] = mapped_column(Text)
+    failed_stage: Mapped[str | None] = mapped_column(String(64))
+    # 当前是第几次尝试（1 起算）。与 AgentRun.attempt 同义，这里冗余一份是为了
+    # 列表接口不必为每行再查一次 run；每次尝试都有独立的 AgentRun 行保留快照，
+    # 因此「这个任务试了几次、每次为什么失败」是可查的。
+    attempt: Mapped[int] = mapped_column(Integer, nullable=False, server_default="1")
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     purge_after: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     objects_purged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -151,6 +226,14 @@ class AgentRun(IdTimestampMixin, Base):
     worker_task_id: Mapped[str | None] = mapped_column(String(255))
     budget_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
     active_slot: Mapped[str | None] = mapped_column(String(16), default="active")
+    # 第几次尝试（1 起算）。每次重试都新建一条 run，旧的那条保留为历史，
+    # 于是失败原因与执行痕迹不会被后一次尝试覆盖——这是可审计的前提。
+    attempt: Mapped[int] = mapped_column(Integer, nullable=False, server_default="1")
+    #: 这次尝试的失败结论（成功时为 NULL）。分类结果随 run 一起留档。
+    failure_code: Mapped[str | None] = mapped_column(String(64))
+    failure_category: Mapped[str | None] = mapped_column(String(32))
+    failure_retryable: Mapped[bool | None] = mapped_column(Boolean)
+    failure_stage: Mapped[str | None] = mapped_column(String(64))
 
 
 class AgentStep(IdTimestampMixin, Base):
@@ -232,6 +315,32 @@ class EvidenceItem(IdTimestampMixin, Base):
     source_ref: Mapped[str] = mapped_column(String(1024), nullable=False)
     fact: Mapped[str] = mapped_column(Text, nullable=False)
     limitations: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    # 下面几项原本只存在于 analysis_result 产物里；界面要按来源与置信度展示证据，
+    # 因此也持久化到证据表，避免前端只能从大 JSON 里翻找。
+    source_type: Mapped[str] = mapped_column(
+        String(64), nullable=False, server_default="observation"
+    )
+    # 置信度允许为空：None 表示「模型没有给出置信度」，0.0 表示「模型给出的
+    # 置信度就是 0」。两者不能混为一谈，否则界面上会用「置信度 0%」把
+    # 「没给」显示成「确信度为 0」，那等于替模型编了一个判断。
+    confidence: Mapped[float | None] = mapped_column(Float, nullable=True)
+    timestamp_start_sec: Mapped[float | None] = mapped_column(Float)
+    timestamp_end_sec: Mapped[float | None] = mapped_column(Float)
+    # 溯源字段：把「这条证据是从哪一帧、哪个相机/区域、在什么策略下、由哪个模型
+    # 版本观测到的」持久化下来。校验门要判定一条结论是否有证据支撑，靠的就是这些
+    # 字段；只存一句 fact 文本的话，证据与结论之间无法建立可核查的连结。
+    timestamp_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    camera_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    region_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    label: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    visible_person_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    sampling_policy_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    observation_policy_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    model_revision: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    content_hash: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    schema_version: Mapped[str] = mapped_column(
+        String(64), nullable=False, server_default="contracts.v0.1"
+    )
 
 
 class ReviewItem(IdTimestampMixin, Base):
@@ -481,3 +590,25 @@ class IdempotencyRecord(Base):
     locked_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     request_preview: Mapped[bytes | None] = mapped_column(LargeBinary)
     replayable: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+
+
+class PasswordResetCode(IdTimestampMixin, Base):
+    """忘记密码用的一次性验证码。
+
+    只存哈希，不存明文；过期时间用 **Unix 秒**存整数而不是 DateTime——
+    SQLite 存 DATETIME 会丢掉时区信息，读写回来是 naive，比较时很容易在
+    「aware vs naive」上出错。整数比较没有这个坑。
+    """
+
+    __tablename__ = "password_reset_codes"
+
+    user_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    code_hash: Mapped[str] = mapped_column(String(255), nullable=False)
+    expires_at_epoch: Mapped[int] = mapped_column(Integer, nullable=False)
+    consumed_at_epoch: Mapped[int | None] = mapped_column(Integer)
+

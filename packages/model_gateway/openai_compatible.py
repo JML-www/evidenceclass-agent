@@ -34,6 +34,7 @@ from .contracts import (
     VisionRequest,
     VisionResult,
 )
+from .egress import MEDIA_CHANNEL, TEXT_CHANNEL, guard_external_call
 from .errors import (
     DeterministicModelRequestError,
     ModelAuthenticationError,
@@ -60,6 +61,31 @@ _UNSUPPORTED_PROVIDER_SCHEMA_KEYS = {
     "minimum",
     "pattern",
 }
+
+
+def _provider_detail(exc: Any) -> str:
+    """从 SDK 异常里抽出 Provider 给出的原因，尽量短且可读。
+
+    优先用响应体里的 ``error.message``（智谱等国内 Provider 会在这里写中文原因），
+    退回 ``detail`` / SDK 自带的 message，最后才是异常字符串。截断到 300 字符：
+    这个值会进入用户可见的失败提示，不该是一整段 HTML 或堆栈。
+    """
+
+    body = getattr(exc, "body", None)
+    if isinstance(body, dict):
+        error = body.get("error")
+        if isinstance(error, dict):
+            message = error.get("message") or error.get("msg")
+            code = error.get("code")
+            if message:
+                return f"[{code}] {message}" if code else str(message)
+        for key in ("detail", "message", "msg"):
+            if body.get(key):
+                return str(body[key])
+    elif isinstance(body, str) and body.strip():
+        return body.strip()[:300]
+    text = getattr(exc, "message", None) or str(exc)
+    return str(text)[:300]
 
 
 def _strict_provider_schema(value: Any) -> Any:
@@ -100,6 +126,23 @@ class TokenPricing:
 
 class OpenAICompatibleAdapter:
     """Use Chat Completions while containing the concrete SDK in this module."""
+
+    @property
+    def provider(self) -> str:
+        """Provider 名称：调用方据此判断这次调用是否属于数据出境。"""
+
+        return self._provider
+
+    @property
+    def model_id(self) -> str:
+        """本次调用的模型 ID。
+
+        对外暴露是为了让「回答来自哪个模型」可被如实标注——此前那段代码读的是
+        ``LOCAL_QWEN_MODEL_PATH`` 环境变量，换成云端模型之后它会显示一个与事实
+        无关的名字。
+        """
+
+        return self._model
 
     def __init__(
         self,
@@ -148,6 +191,7 @@ class OpenAICompatibleAdapter:
         )
 
     def chat(self, request: ChatRequest) -> ChatResult:
+        guard_external_call(TEXT_CHANNEL, provider=self._provider)
         messages = [message.model_dump() for message in request.messages]
         raw, metadata = self._complete(
             messages=messages,
@@ -162,14 +206,9 @@ class OpenAICompatibleAdapter:
         return ChatResult(metadata=metadata, parsed=parsed)
 
     def observe(self, request: VisionRequest) -> VisionResult:
+        guard_external_call(MEDIA_CHANNEL, provider=self._provider)
         content: list[dict[str, Any]] = [{"type": "text", "text": request.instruction}]
-        content.extend(
-            {
-                "type": "image_url",
-                "image_url": {"url": image_ref, "detail": "low"},
-            }
-            for image_ref in request.image_refs
-        )
+        content.extend(self._image_content(image_ref) for image_ref in request.image_refs)
         raw, metadata = self._complete(
             messages=[
                 {
@@ -195,14 +234,9 @@ class OpenAICompatibleAdapter:
         return VisionResult(metadata=metadata, parsed=parsed)
 
     def observe_structured(self, request: StructuredVisionRequest) -> StructuredVisionResult:
+        guard_external_call(MEDIA_CHANNEL, provider=self._provider)
         content: list[dict[str, Any]] = [{"type": "text", "text": request.instruction}]
-        content.extend(
-            {
-                "type": "image_url",
-                "image_url": {"url": image_ref, "detail": "low"},
-            }
-            for image_ref in request.image_refs
-        )
+        content.extend(self._image_content(image_ref) for image_ref in request.image_refs)
         raw, metadata = self._complete(
             messages=[
                 {
@@ -224,6 +258,58 @@ class OpenAICompatibleAdapter:
             parsed=StructuredVisionOutput(structured=raw),
         )
 
+    # ------------------------------------------------------- Provider 方言钩子
+    # 下面四个方法把「某家 Provider 与 OpenAI 的差异」收敛成四个可覆写点。
+    # 目的是让 GLM 这类「OpenAI 兼容、但不完全一致」的服务只需覆写差异，
+    # 而不必把请求构造、错误映射、用量记账整条链路再抄一遍——抄一遍就意味着
+    # 错误码映射会在两个地方各演化一次，迟早不一致。
+
+    def _build_request(
+        self,
+        *,
+        messages: list[dict[str, Any]],
+        schema: dict[str, Any],
+        schema_name: str,
+        context: InvocationContext,
+    ) -> dict[str, Any]:
+        """构造 Chat Completions 的请求体（OpenAI 原生方言）。"""
+
+        return {
+            "model": self._model,
+            "messages": messages,
+            "max_completion_tokens": context.max_output_tokens,
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": schema_name,
+                    "strict": True,
+                    "schema": _strict_provider_schema(schema),
+                },
+            },
+            "timeout": context.timeout_seconds,
+        }
+
+    def _image_content(self, image_ref: str) -> dict[str, Any]:
+        """一张图在消息体里的表示。"""
+
+        return {"type": "image_url", "image_url": {"url": image_ref, "detail": "low"}}
+
+    def _message_text(self, message: Any) -> str | None:
+        """从响应消息里取出正文。返回 ``None`` 表示响应没有可用的文本。"""
+
+        content = message.content
+        return content if isinstance(content, str) else None
+
+    def _normalize_payload(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """对解析出来的 JSON 做有界归一。默认不做任何改动。
+
+        覆写它的前提是：**只能丢弃冗余，不能发明内容**。用于修补「Schema 无法
+        表达、而 Provider 又不做结构校验」的那类约束——例如某个数组要求取值唯一，
+        而 JSON Schema 的 ``uniqueItems`` 在 ``json_object`` 模式下根本不被执行。
+        """
+
+        return payload
+
     def _complete(
         self,
         *,
@@ -233,21 +319,11 @@ class OpenAICompatibleAdapter:
         context: InvocationContext,
     ) -> tuple[dict[str, Any], InvocationMetadata]:
         started = perf_counter()
+        request_kwargs = self._build_request(
+            messages=messages, schema=schema, schema_name=schema_name, context=context
+        )
         try:
-            completion = self._client.chat.completions.create(
-                model=self._model,
-                messages=messages,
-                max_completion_tokens=context.max_output_tokens,
-                response_format={
-                    "type": "json_schema",
-                    "json_schema": {
-                        "name": schema_name,
-                        "strict": True,
-                        "schema": _strict_provider_schema(schema),
-                    },
-                },
-                timeout=context.timeout_seconds,
-            )
+            completion = self._client.chat.completions.create(**request_kwargs)
         except APITimeoutError as exc:
             raise ModelTimeoutError("provider request timed out") from exc
         except RateLimitError as exc:
@@ -259,7 +335,12 @@ class OpenAICompatibleAdapter:
         except BadRequestError as exc:
             if getattr(exc, "code", None) in {"content_filter", "safety_violation"}:
                 raise ModelContentPolicyError("provider blocked the request") from exc
-            raise DeterministicModelRequestError("provider rejected the request") from exc
+            # 必须带上 Provider 自己给的原因。丢掉它的话，现场只剩一句
+            # 「provider rejected the request」——而真正的原因是「max_tokens 超出
+            # 范围」「模型不存在」这类**可操作**的信息，排查时全靠它。
+            raise DeterministicModelRequestError(
+                f"provider rejected the request: {_provider_detail(exc)}"
+            ) from exc
         except APIConnectionError as exc:
             raise ModelServerError("provider connection failed") from exc
         except APIStatusError as exc:
@@ -274,7 +355,7 @@ class OpenAICompatibleAdapter:
             raise ModelContentPolicyError("provider refused the request")
         if completion.choices[0].finish_reason == "content_filter":
             raise ModelContentPolicyError("provider content filter stopped the response")
-        content = message.content
+        content = self._message_text(message)
         if not isinstance(content, str):
             raise SchemaParseError("provider response did not contain text JSON")
 
@@ -291,6 +372,8 @@ class OpenAICompatibleAdapter:
                 "provider response JSON root must be an object",
                 raw_response_ref=raw_response_ref,
             )
+        # 允许子类在不发明内容的前提下做有界归一（见 ``_normalize_payload``）。
+        parsed = self._normalize_payload(parsed)
 
         usage = completion.usage
         input_tokens = int(usage.prompt_tokens) if usage is not None else 0

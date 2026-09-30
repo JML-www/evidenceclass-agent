@@ -129,7 +129,8 @@ export function NewAnalysisPage() {
       await startJob(job.id)
       await queryClient.invalidateQueries({ queryKey: ['jobs'] })
       toast.notify('分析任务已创建并开始执行', 'success')
-      navigate(`/runs/${job.id}`)
+      // 带上来源标记：RunPage 据此在任务跑完后自动打开结果页。
+      navigate(`/runs/${job.id}`, { state: { fromSubmit: true } })
     } catch (error) {
       setSubmitted(false)
       setSubmitError(error instanceof Error ? error.message : '创建分析失败')

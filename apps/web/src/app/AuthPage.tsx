@@ -1,10 +1,10 @@
 import React from 'react'
 import { Link, useLocation, useNavigate } from 'react-router-dom'
-import { isMockApi, login } from '../api/client'
+import { isMockApi, login, resetWorkspaceScopedState } from '../api/client'
 import { IconArrowRight, IconLock, IconShield } from '../components/icons'
 import { AuthLayout } from './AuthLayout'
 
-type RegisteredState = { email?: string; registered?: boolean } | null
+type RegisteredState = { email?: string; registered?: boolean; reset?: boolean } | null
 
 export function AuthPage() {
   const navigate = useNavigate()
@@ -21,9 +21,13 @@ export function AuthPage() {
     setError('')
     try {
       const result = await login(email, password)
+      // 换账号必须先丢掉上一个工作区的会话缓存，否则会带着旧的工作区 id 发请求。
+      resetWorkspaceScopedState()
       window.localStorage.setItem('evidenceclass.access_token', result.access_token)
       if (result.workspace_id) {
         window.localStorage.setItem('evidenceclass.workspace_id', result.workspace_id)
+      } else {
+        window.localStorage.removeItem('evidenceclass.workspace_id')
       }
       navigate('/jobs')
     } catch (requestError) {
@@ -43,6 +47,12 @@ export function AuthPage() {
       {preset?.registered && (
         <div className="auth-notice" role="status">
           账号已创建，请使用刚设置的密码登录。
+        </div>
+      )}
+
+      {preset?.reset && (
+        <div className="auth-notice" role="status">
+          密码已重置，请用新密码登录。
         </div>
       )}
 
@@ -90,6 +100,10 @@ export function AuthPage() {
             </>
           )}
         </button>
+
+        <p className="auth-alt" style={{ marginTop: 4 }}>
+          <Link to="/forgot-password">忘记密码？</Link>
+        </p>
       </form>
 
       <p className="auth-alt">

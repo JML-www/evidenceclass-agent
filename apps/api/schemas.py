@@ -31,6 +31,163 @@ class LoginResponse(StrictSchema):
     workspace_id: UUID | None = None
 
 
+class PasswordResetRequest(StrictSchema):
+    """申请重置密码。响应一律 202，不暴露邮箱是否注册过。"""
+
+    email: str = Field(min_length=3, max_length=320)
+
+
+class PasswordResetConfirmRequest(StrictSchema):
+    email: str = Field(min_length=3, max_length=320)
+    code: str = Field(min_length=4, max_length=12)
+    new_password: str = Field(min_length=8, max_length=512)
+
+
+class PasswordResetAcceptedResponse(StrictSchema):
+    status: Literal["accepted"] = "accepted"
+    expires_in_seconds: int
+    #: 验证码的送达方式：``local`` 表示本地模式直接回给界面（无邮件服务时用），
+    #: ``log`` 表示只写进服务端日志。
+    delivery: Literal["local", "log"]
+    #: 仅在 delivery == "local" 时返回；生产环境不启用。
+    code: str | None = None
+
+
+class PasswordResetDoneResponse(StrictSchema):
+    status: Literal["password-updated"] = "password-updated"
+
+
+class WorkspaceSummaryResponse(StrictSchema):
+    workspace_id: UUID
+    name: str
+    role: str
+    is_current: bool = False
+
+
+class WorkspaceCreateRequest(StrictSchema):
+    name: str = Field(min_length=1, max_length=160)
+
+
+class WorkspaceMemberRequest(StrictSchema):
+    """邀请成员或调整其角色（阶段 13.1 的 RBAC 管理面）。"""
+
+    email: str = Field(min_length=3, max_length=320)
+    role: Literal["OWNER", "ANALYST", "REVIEWER", "VIEWER"]
+
+
+class WorkspaceMemberResponse(StrictSchema):
+    user_id: UUID
+    email: str
+    role: str
+    created_at: datetime | None = None
+
+
+class WorkspacePolicyRequest(StrictSchema):
+    """更新工作区策略（阶段 13.5 的模型出境开关）。
+
+    ``null`` 表示**清除**工作区设置、回到「跟随部署默认」，而不是「保持不变」。
+    做成一次显式操作而不是「缺省即保留」：用户从「只允许本地」改回「跟随服务端」
+    之后，服务端之后再调整默认值应当继续对它生效。
+
+    字段必填（可为 null），避免客户端漏传时被当成「清除」而悄悄放宽隐私边界。
+    """
+
+    egress_policy: (
+        Literal["local_only", "text_external_allowed", "media_external_allowed"] | None
+    )
+
+
+class WorkspacePolicyResponse(StrictSchema):
+    workspace_id: UUID
+    #: **最终生效**的策略——界面显示与权限判断都用它。
+    egress_policy: str
+    #: 工作区**显式**设置的值；``None`` 表示未设置，跟随部署默认。
+    egress_policy_explicit: str | None = None
+    #: 生效值的来源：``workspace``（显式配置）或 ``deployment``（部署默认）。
+    egress_policy_source: str = "deployment"
+    #: 部署默认值。界面上「跟随默认」三个字必须能展开成具体值，
+    #: 否则用户看到的仍是「当前是 X」，而不知道 X 是谁定的。
+    deployment_egress_policy: str = "local_only"
+
+
+class ModelOption(StrictSchema):
+    """目录里的一个可选模型，供界面渲染下拉框。
+
+    免费/付费与能力都如实标出：用户在免费档与付费档之间选择时，
+    「这个要不要钱」「这个能不能看图」是决定性的两条信息。
+    """
+
+    id: str
+    label: str
+    provider: str
+    capability: str
+    free: bool
+    external: bool
+    context_window: int
+    max_output_tokens: int
+    summary: str
+    advisory_concurrency: int | None = None
+    deprecated: bool = False
+    superseded_by: str | None = None
+    billing_hint: str = ""
+    requires_api_key: bool = True
+
+
+class ModelCatalogResponse(StrictSchema):
+    """模型目录 + 当前工作区的选择 + 运行环境是否具备调用条件。
+
+    把三件事放在同一个响应里，是因为它们必须一起被解释：只给目录而不说
+    「API Key 没配」，用户会选完云端模型然后困惑为什么分析不出结果。
+    """
+
+    workspace_id: UUID
+    text_models: list[ModelOption]
+    vision_models: list[ModelOption]
+    #: 当前生效的模型（已应用默认值回退，因此总是具体值）。
+    chat_model: str
+    vision_model: str
+    #: 用户是否显式选过；``None`` 表示跟随默认。
+    selected_chat_model: str | None = None
+    selected_vision_model: str | None = None
+    #: 云模型能否被调用。
+    glm_api_key_configured: bool
+    glm_base_url: str
+    #: 本地离线链路的状态。
+    local_qwen_configured: bool
+    funasr_base_url: str = ""
+    #: 数据出境策略；选云端模型时必须足够宽松，否则调用会被拦下。
+    egress_policy: str
+
+
+class ModelSelectionRequest(StrictSchema):
+    """更新工作区的模型选择。
+
+    两个字段都传：``None`` 表示「该能力改回跟随默认」。
+
+    **刻意不做部分更新**——只传视觉模型而让文本模型保持原值的语义，会让
+    「我到底改了什么」变得依赖于读实现，而这里的代价是用户看到结果不对却
+    找不到原因。
+    """
+
+    chat_model: str | None = Field(default=None, max_length=64)
+    vision_model: str | None = Field(default=None, max_length=64)
+
+
+class ModelCheckRequest(StrictSchema):
+    """对指定模型做一次最小连通性自检。"""
+
+    model: str = Field(min_length=1, max_length=64)
+    capability: Literal["text", "vision"]
+
+
+class ModelCheckResponse(StrictSchema):
+    ok: bool
+    model: str
+    capability: str
+    detail: str
+    latency_ms: float | None = None
+
+
 class CreateJobRequest(StrictSchema):
     mode: Literal["image", "video", "structured"]
     goal: str = Field(default="analyze classroom evidence", min_length=1, max_length=2_000)
@@ -48,6 +205,14 @@ class JobResponse(StrictSchema):
     updated_at: datetime | None = None
     error_code: str | None = None
     error_message: str | None = None
+    # 失败的结构化描述：界面据此渲染「该做什么」，而不是对每种错误都显示同一句猜测。
+    error_category: str | None = None
+    error_retryable: bool | None = None
+    error_action: str | None = None
+    error_hint: str | None = None
+    failed_stage: str | None = None
+    #: 当前是第几次尝试（1 起算）。大于 1 说明发生了自动重试。
+    attempt: int = 1
 
 
 class StartResponse(StrictSchema):
@@ -56,6 +221,8 @@ class StartResponse(StrictSchema):
     job_status: str
     run_status: str
     task_id: str | None = None
+    #: 本次排入的是第几次尝试（1 起算）。retry 会返回 >1 的值。
+    attempt: int = 1
 
 
 class UploadInitRequest(StrictSchema):

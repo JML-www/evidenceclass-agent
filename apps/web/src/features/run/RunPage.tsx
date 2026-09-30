@@ -1,8 +1,18 @@
 import React from 'react'
-import { useNavigate, useParams } from 'react-router-dom'
+import { useLocation, useNavigate, useParams } from 'react-router-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { cancelJob, getRun, isMockApi, listJobs, rerunJob, streamJobEvents } from '../../api/client'
-import type { AgentStep, Job, JobStatus } from '../../types'
+import {
+  cancelJob,
+  deleteJob,
+  getMe,
+  getModels,
+  getRun,
+  isMockApi,
+  listJobs,
+  rerunJob,
+  type ModelCatalog,
+} from '../../api/client'
+import type { Job, JobFailure, JobStatus } from '../../types'
 import {
   EmptyState,
   ErrorState,
@@ -16,63 +26,166 @@ import { IconInfo, IconRefresh, IconX } from '../../components/icons'
 import { useToast } from '../../components/Toast'
 import { statusText } from '../../lib/constants'
 
+/** 失败类别 → 中文标签，便于用户一眼看出是哪一层出的问题。 */
+const CATEGORY_LABEL: Record<string, string> = {
+  INPUT: '输入',
+  MEDIA: '素材',
+  SCHEMA: '库结构',
+  DATABASE: '数据库',
+  MODEL: '模型',
+  BROKER: '任务队列',
+  BUDGET: '预算',
+  PERMISSION: '权限',
+  RETRIEVAL: '知识检索',
+  INTERNAL: '系统内部',
+}
+
+type Remediation = {
+  /** 主按钮文案；为空表示这类失败没有可点的动作，只能照提示操作。 */
+  label: string
+  kind: 'rerun' | 'navigate' | 'none'
+  to?: string
+  /** 补充说明，解释为什么这个动作能解决问题。 */
+  note: string
+}
+
+/**
+ * 把后端给出的处置动作翻成界面动作。
+ *
+ * 关键点：**这里不猜测原因**。过去无论什么错误都提示「检查媒体格式和大小、
+ * 重新运行」，于是一个数据库结构过期的失败会被当成素材问题，用户反复重传
+ * 却永远失败。现在原因与动作都由后端失败目录给出，前端只负责渲染。
+ */
+/** 目录里的展示名；查不到就退回原始 ID，绝不猜。 */
+function labelOf(catalog: ModelCatalog, id: string, capability: 'text' | 'vision'): string {
+  const pool = capability === 'text' ? catalog.text_models : catalog.vision_models
+  return pool.find(item => item.id === id)?.label ?? id
+}
+
+/** 该模型是否会把数据发到本机之外。查不到时按「会」处理（fail closed）。 */
+function isExternalModel(
+  catalog: ModelCatalog,
+  id: string,
+  capability: 'text' | 'vision',
+): boolean {
+  const pool = capability === 'text' ? catalog.text_models : catalog.vision_models
+  const option = pool.find(item => item.id === id)
+  return option ? option.external : true
+}
+
+function remediationFor(failure: JobFailure): Remediation {
+  switch (failure.action) {
+    case 'RETRY':
+      return {
+        label: '重新运行',
+        kind: 'rerun',
+        note: '重新运行会创建一条新的执行记录，历史记录不会被覆盖。',
+      }
+    case 'WAIT_AND_RETRY':
+      return {
+        label: '稍后重新运行',
+        kind: 'rerun',
+        note: '这是可自行恢复的问题，等待片刻后重试即可；连续重试会加重排队。',
+      }
+    case 'FIX_MEDIA':
+      return {
+        label: '重新提交素材',
+        kind: 'navigate',
+        to: '/analysis/new',
+        note: '问题出在素材本身，需要换一份素材后重新提交分析。',
+      }
+    case 'FIX_INPUT':
+      return {
+        label: '返回新建分析',
+        kind: 'navigate',
+        to: '/analysis/new',
+        note: '请调整提交内容后重新发起分析。',
+      }
+    case 'RESTART_TO_HEAL':
+      return {
+        label: '重启后重新运行',
+        kind: 'rerun',
+        note: '这是服务端结构或组件问题，与素材无关。请先重启服务（结构会自动补齐），再重新运行。',
+      }
+    case 'CONTACT_SUPPORT':
+      return {
+        label: '',
+        kind: 'none',
+        note: '这类问题需要结合服务端日志排查，请把本次运行 ID 与错误码一并反馈。',
+      }
+    default:
+      return { label: '', kind: 'none', note: '' }
+  }
+}
+
 export function RunPage() {
   const { jobId: routeJobId } = useParams()
   const navigate = useNavigate()
+  const location = useLocation()
   const queryClient = useQueryClient()
   const toast = useToast()
+  // 只读展示工作区当前生效的模型，用来替换资源摘要里原先写死的占位值。
+  const modelsQuery = useQuery({ queryKey: ['models'], queryFn: getModels })
+  const catalog = modelsQuery.data
+  // 只有「刚提交完分析」进来的这一次才自动去结果页；直接打开历史任务不打扰。
+  const fromSubmit = Boolean(
+    (location.state as { fromSubmit?: boolean } | null)?.fromSubmit,
+  )
+  // 删除是不可逆动作：界面上只对 Owner 展示，后端另有 job:delete 权限校验。
+  const meQuery = useQuery({ queryKey: ['me'], queryFn: getMe, enabled: !isMockApi })
+  const isOwner = !isMockApi && meQuery.data?.role === 'OWNER'
   // 从侧边栏进入 /runs 时 URL 里没有 id：回退到最近一次任务，而不是写死一个
   // 演示 id 去打后端（那会被 422 拒绝）。
   const jobsQuery = useQuery({
     queryKey: ['jobs'],
     queryFn: listJobs,
-    enabled: !isMockApi && !routeJobId,
+    // 没有路由参数时才需要列表兜底；Mock 模式下同样需要这个查询。
+    enabled: !routeJobId,
   })
-  const jobId = routeJobId ?? (isMockApi ? 'job_8f21' : jobsQuery.data?.[0]?.id)
+  const jobId = routeJobId ?? jobsQuery.data?.[0]?.id
+  // 轮询与实时订阅都归 TaskWorkspace 统一管理（同一个 queryKey），这里只读
+  // 缓存。此前本页自己又开了 5 秒轮询 + 一条 SSE，与外壳里的订阅叠加，
+  // 同一个任务每几秒被拉两遍——服务端日志因此看起来在无限重复。
   const runQuery = useQuery({
     queryKey: ['run', jobId],
     queryFn: () => getRun(jobId as string),
     enabled: Boolean(jobId),
-    refetchInterval: query =>
-      query.state.data?.job.status === 'RUNNING' || query.state.data?.job.status === 'QUEUED'
-        ? 5_000
-        : false,
     notifyOnChangeProps: ['data', 'isLoading', 'isError', 'isFetching', 'status'],
   })
   const data = runQuery.data
   const [actionError, setActionError] = React.useState('')
 
+  // 任务从「进行中」翻到终态时自动打开结果页——否则进度条走到 100% 就没有
+  // 下一步了。要求真的观察到状态变化，所以直接打开一个已完成的历史任务不会触发。
+  const previousStatus = React.useRef<JobStatus | null>(null)
   React.useEffect(() => {
-    if (isMockApi || !jobId) return
-    const controller = new AbortController()
-    streamJobEvents(jobId, event => {
-      const progress = Number(event.payload.progress ?? event.payload.job_progress ?? NaN)
-      const status = String(event.payload.status ?? event.payload.job_status ?? '').toUpperCase()
-      queryClient.setQueryData(
-        ['run', jobId],
-        (previous: { job: Job; steps: AgentStep[] } | undefined) =>
-          previous
-            ? {
-                ...previous,
-                job: {
-                  ...previous.job,
-                  progress: Number.isFinite(progress) ? progress : previous.job.progress,
-                  status: status in statusText ? (status as JobStatus) : previous.job.status,
-                },
-              }
-            : previous,
-      )
-    }).catch(() => undefined)
-    return () => controller.abort()
-  }, [jobId, queryClient])
+    const current = runQuery.data?.job.status ?? null
+    if (!current) return
+    const before = previousStatus.current
+    previousStatus.current = current
+    if (!fromSubmit || !jobId || !before || before === current) return
+    if (current !== 'SUCCEEDED' && current !== 'NEEDS_REVIEW') return
+    toast.notify('分析已完成，正在打开结果页…', 'success')
+    const timer = setTimeout(
+      () => navigate(`/results?job_id=${jobId}`, { replace: true, state: null }),
+      1500,
+    )
+    return () => clearTimeout(timer)
+  }, [runQuery.data?.job.status, fromSubmit, jobId, navigate, toast])
 
-  const action = async (kind: 'cancel' | 'rerun') => {
+  const action = async (kind: 'cancel' | 'rerun' | 'delete') => {
     if (!jobId) return
     setActionError('')
     try {
       if (kind === 'cancel') {
         await cancelJob(jobId)
         toast.notify('任务已取消', 'success')
+      } else if (kind === 'delete') {
+        await deleteJob(jobId)
+        await queryClient.invalidateQueries({ queryKey: ['jobs'] })
+        toast.notify('任务已删除，媒体文件会在保留期结束后自动清理', 'success')
+        navigate('/jobs')
+        return
       } else {
         const result = await rerunJob(jobId)
         if (result && typeof result === 'object' && 'job_id' in result) {
@@ -123,6 +236,15 @@ export function RunPage() {
               <IconRefresh size={15} />
               重新运行
             </button>
+            {isOwner && (
+              <button
+                className="secondary-button"
+                disabled={!data || data.job.status === 'RUNNING'}
+                onClick={() => action('delete')}
+              >
+                删除任务
+              </button>
+            )}
           </div>
         }
       />
@@ -133,6 +255,24 @@ export function RunPage() {
         </div>
       )}
 
+      {data && ['SUCCEEDED', 'NEEDS_REVIEW'].includes(data.job.status) && (
+        <div className="result-callout" role="status">
+          <div className="result-callout-text">
+            <b>分析已完成，结果已生成</b>
+            <p>
+              指标与报告在「结果与问答」，逐条证据在「证据浏览器」，
+              报告文件可在结果页直接下载。
+            </p>
+          </div>
+          <button
+            className="primary-button"
+            onClick={() => navigate(`/results?job_id=${jobId}`)}
+          >
+            查看分析结果
+          </button>
+        </div>
+      )}
+
       {runQuery.isLoading ? (
         <LoadingState label="正在载入执行时间线…" />
       ) : runQuery.isError || !data ? (
@@ -140,12 +280,76 @@ export function RunPage() {
       ) : (
         <div className="run-grid">
           <section className="panel">
-            {data.job.error && (
+            {/* 只有真正处于失败态才给出「处置动作」。任务已重新排队/正在运行时
+                仍然把上一条错误连同按钮一起显示，会让人以为还没重试而反复点击。 */}
+            {data.job.error && data.job.status === 'FAILED' && (
               <div className="run-error">
-                <b>错误码：{data.job.error}</b>
-                <p>可先检查媒体格式和大小，再使用“重新运行”创建新的执行记录。</p>
+                <div className="run-error-head">
+                  <b>错误码：{data.job.failure?.code ?? data.job.error}</b>
+                  {data.job.failure?.category && (
+                    <span className="run-error-tag">
+                      {CATEGORY_LABEL[data.job.failure.category] ?? data.job.failure.category}
+                    </span>
+                  )}
+                  {data.job.failure?.stage && (
+                    <span className="run-error-tag">阶段：{data.job.failure.stage}</span>
+                  )}
+                </div>
+                {/* 原因说明由后端给出；没有结构化信息时才退回原始错误文本。 */}
+                <p>{data.job.failure?.hint ?? '本次分析未能完成。'}</p>
+                {(() => {
+                  const remediation = remediationFor(data.job.failure ?? { code: data.job.error })
+                  return (
+                    <>
+                      {remediation.note && (
+                        <p className="run-error-note">{remediation.note}</p>
+                      )}
+                      {remediation.kind === 'rerun' && (
+                        <button
+                          className="primary-button"
+                          onClick={() => action('rerun')}
+                        >
+                          <IconRefresh size={15} />
+                          {remediation.label}
+                        </button>
+                      )}
+                      {remediation.kind === 'navigate' && (
+                        <button
+                          className="primary-button"
+                          onClick={() => navigate(remediation.to as string)}
+                        >
+                          {remediation.label}
+                        </button>
+                      )}
+                    </>
+                  )
+                })()}
+                {data.job.failure?.message && (
+                  <details className="run-error-detail">
+                    <summary>技术细节</summary>
+                    <pre>{data.job.failure.message}</pre>
+                  </details>
+                )}
               </div>
             )}
+            {data.job.error && data.job.status !== 'FAILED' && (
+              <div className="run-error run-error-stale">
+                <b>上次失败：{data.job.failure?.code ?? data.job.error}</b>
+                <p>{data.job.failure?.hint ?? '上一次运行未能完成，本次运行进行中。'}</p>
+              </div>
+            )}
+            {/* 自动重试是系统行为，必须让人看得见：否则任务在「排队中」停留时
+                用户会以为卡住了，或者误以为需要自己再点一次。 */}
+            {Boolean(data.job.attempt && data.job.attempt > 1) &&
+              (data.job.status === 'QUEUED' || data.job.status === 'RUNNING') && (
+                <div className="run-retry-note" role="status">
+                  <b>第 {data.job.attempt} 次尝试</b>
+                  <p>
+                    上一次失败属于可自行恢复的问题，系统已自动重排本次尝试，无需手动操作。
+                    连续失败达到上限后才会转为等待人工处理。
+                  </p>
+                </div>
+              )}
             <div className="run-summary">
               <div>
                 <StatusBadge status={data.job.status} />
@@ -166,9 +370,38 @@ export function RunPage() {
           <aside className="run-side">
             <section className="panel">
               <h3 className="section-title">资源摘要</h3>
-              <KeyValue label="Provider" value="local-fake" />
-              <KeyValue label="Model" value="deterministic-v1" />
-              <KeyValue label="版本" value="runtime@0.8" />
+              {/*
+                这里原先写死了「Provider: local-fake / Model: deterministic-v1」。
+                那是模型接入之前的占位值，换成真实模型后它们就变成了一句假话——
+                而这一页的全部意义是「可追溯」。现在改为显示工作区当前实际
+                生效的模型，并明确标注这是「当前配置」而非「本次运行的快照」：
+                我们只在指标里记了每次调用的模型，没有把它落到任务行上。
+              */}
+              {modelsQuery.isLoading ? (
+                <p className="muted-line">正在读取模型配置…</p>
+              ) : catalog ? (
+                <>
+                  <KeyValue
+                    label="视觉模型"
+                    value={`${labelOf(catalog, catalog.vision_model, 'vision')}（当前配置）`}
+                  />
+                  <KeyValue
+                    label="文本模型"
+                    value={`${labelOf(catalog, catalog.chat_model, 'text')}（当前配置）`}
+                  />
+                  <KeyValue
+                    label="数据流向"
+                    value={
+                      isExternalModel(catalog, catalog.vision_model, 'vision') ||
+                      isExternalModel(catalog, catalog.chat_model, 'text')
+                        ? '包含云端调用'
+                        : '全部在本机完成'
+                    }
+                  />
+                </>
+              ) : (
+                <p className="muted-line">暂时读不到模型配置。</p>
+              )}
               <KeyValue label="产物" value={`${data.steps.length} 个执行节点`} />
             </section>
             <section className="panel callout">

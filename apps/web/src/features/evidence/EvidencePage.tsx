@@ -1,72 +1,156 @@
 import React from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
-import { isMockApi, listEvidence, listJobs } from '../../api/client'
 import {
-  EmptyState,
-  ErrorState,
-  InfoBlock,
-  LoadingState,
-  PageHeader,
-} from '../../components'
-import {
-  IconChevronRight,
-  IconDownload,
-  IconImage,
-  IconMore,
-  IconPlay,
-} from '../../components/icons'
+  fetchAssetBlobUrl,
+  fetchJobFrame,
+  formatClock,
+  isMockApi,
+  listAssets,
+  listEvidence,
+  listJobs,
+} from '../../api/client'
+import { EmptyState, ErrorState, LoadingState, PageHeader } from '../../components'
+import { IconDownload, IconFileText, IconImage } from '../../components/icons'
 
+/**
+ * 证据浏览器。
+ *
+ * 这一版围绕「证据必须能回到视频里的一个时刻」重排：
+ *  - 左栏是按时间排序的证据清单，每行固定宽度的时间列（mm:ss / 全局）；
+ *  - 右栏给出该时刻的画面（视频任务直接放播放器并自动定位，图片任务放静帧）、
+ *    一行定位信息（时间 · 帧号 · 素材），再下面是观察与适用边界；
+ *  - 模型没给置信度就不显示百分比，没有确定性结果就只留一行指路，
+ *    不再让每个条目都背一段重复的长解释。
+ */
 export function EvidencePage() {
   const navigate = useNavigate()
   const location = useLocation()
-  const jobsQuery = useQuery({
-    queryKey: ['jobs'],
-    queryFn: listJobs,
-    enabled: !isMockApi,
-  })
+  const jobsQuery = useQuery({ queryKey: ['jobs'], queryFn: listJobs })
   const jobId =
-    new URLSearchParams(location.search).get('job_id') ??
-    (isMockApi ? 'job_8f21' : jobsQuery.data?.[0]?.id)
+    new URLSearchParams(location.search).get('job_id') ?? jobsQuery.data?.[0]?.id
+
   const evidenceQuery = useQuery({
     queryKey: ['evidence', jobId],
     queryFn: () => listEvidence(jobId as string),
     enabled: Boolean(jobId),
   })
-  const [selected, setSelected] = React.useState<string | null>(() =>
-    window.localStorage.getItem('evidenceclass.selected_evidence'),
-  )
-  const [tag, setTag] = React.useState('全部标签')
-  const [sourceFilter, setSourceFilter] = React.useState('全部来源')
-  const [regionFilter, setRegionFilter] = React.useState('全部区域')
-  const [reviewFilter, setReviewFilter] = React.useState('全部状态')
+  const assetsQuery = useQuery({
+    queryKey: ['assets', jobId],
+    queryFn: () => listAssets(jobId as string),
+    enabled: Boolean(jobId) && !isMockApi,
+  })
+
+  const [selected, setSelected] = React.useState<string | null>(null)
+  const [sourceFilter, setSourceFilter] = React.useState('全部')
+  const [order, setOrder] = React.useState<'time' | 'reverse'>('time')
   const [message, setMessage] = React.useState('')
-  const [moreOpen, setMoreOpen] = React.useState(false)
 
   const allEvidence = evidenceQuery.data ?? []
-  const sources = [...new Set(allEvidence.map(item => item.source))]
-  const regions = [...new Set(allEvidence.map(item => item.region))]
-  const evidence = allEvidence.filter(
-    item =>
-      (tag === '全部标签' || item.tag === tag) &&
-      (sourceFilter === '全部来源' || item.source === sourceFilter) &&
-      (regionFilter === '全部区域' || item.region === regionFilter) &&
-      (reviewFilter === '全部状态' || item.review === reviewFilter),
-  )
+  const sourceTypes = [...new Set(allEvidence.map(item => item.sourceType))]
+  const evidence = React.useMemo(() => {
+    const filtered = allEvidence.filter(
+      item => sourceFilter === '全部' || item.sourceType === sourceFilter,
+    )
+    // 时间轴顺序是默认视角：证据的价值就在于「哪一刻发生了什么」。
+    const withTime = [...filtered].sort((a, b) => {
+      const left = a.timestampSec ?? Number.MAX_SAFE_INTEGER
+      const right = b.timestampSec ?? Number.MAX_SAFE_INTEGER
+      return order === 'time' ? left - right : right - left
+    })
+    return withTime
+  }, [allEvidence, sourceFilter, order])
+
   const current = evidence.find(item => item.id === selected) ?? evidence[0]
 
+  // 源素材：视频任务要放播放器，必须拿到素材 id 与 mime。
+  const sourceAsset = (assetsQuery.data ?? []).find(
+    asset => String(asset.role) === 'source',
+  )
+  const assetId = sourceAsset ? String(sourceAsset.asset_id ?? sourceAsset.id ?? '') : ''
+  const assetMime = String(sourceAsset?.mime ?? '')
+  const isVideo = assetMime.startsWith('video/')
+
+  const [assetUrl, setAssetUrl] = React.useState<string | null>(null)
   React.useEffect(() => {
-    if (!moreOpen) return
-    const close = () => setMoreOpen(false)
-    window.addEventListener('click', close)
-    return () => window.removeEventListener('click', close)
-  }, [moreOpen])
+    if (!jobId || !assetId || !isVideo) {
+      setAssetUrl(null)
+      return
+    }
+    let objectUrl: string | null = null
+    let cancelled = false
+    void fetchAssetBlobUrl(jobId, assetId).then(url => {
+      if (cancelled) {
+        if (url) URL.revokeObjectURL(url)
+        return
+      }
+      objectUrl = url
+      setAssetUrl(url)
+    })
+    return () => {
+      cancelled = true
+      if (objectUrl) URL.revokeObjectURL(objectUrl)
+    }
+  }, [jobId, assetId, isVideo])
+
+  // 静帧：图片任务，或视频播放器不可用时兜底。
+  const [frameUrl, setFrameUrl] = React.useState<string | null>(null)
+  const [frameState, setFrameState] = React.useState<'idle' | 'loading' | 'missing'>('idle')
+  React.useEffect(() => {
+    const atSeconds = current?.timestampSec
+    if (!jobId || atSeconds == null || (isVideo && assetUrl)) {
+      setFrameUrl(null)
+      setFrameState('idle')
+      return
+    }
+    let objectUrl: string | null = null
+    let cancelled = false
+    setFrameState('loading')
+    void fetchJobFrame(jobId, atSeconds).then(url => {
+      if (cancelled) {
+        if (url) URL.revokeObjectURL(url)
+        return
+      }
+      objectUrl = url
+      setFrameUrl(url)
+      setFrameState(url ? 'idle' : 'missing')
+    })
+    return () => {
+      cancelled = true
+      if (objectUrl) URL.revokeObjectURL(objectUrl)
+    }
+  }, [jobId, current?.id, current?.timestampSec, isVideo, assetUrl])
+
+  // 播放器：证据切换时把进度条定位到这一刻。
+  const videoRef = React.useRef<HTMLVideoElement | null>(null)
+  React.useEffect(() => {
+    const node = videoRef.current
+    const atSeconds = current?.timestampSec
+    if (!node || atSeconds == null) return
+    const seek = () => {
+      try {
+        node.currentTime = atSeconds
+      } catch {
+        /* seek 在元数据就绪前可能抛错，忽略即可 */
+      }
+    }
+    if (node.readyState >= 1) seek()
+    else node.addEventListener('loadedmetadata', seek, { once: true })
+  }, [assetUrl, current?.id, current?.timestampSec])
 
   const exportCsv = () => {
     const body = [
-      'evidence_id,time,tag,observation,confidence',
+      'evidence_id,time_seconds,time_clock,source_type,frame_ref,fact,confidence',
       ...evidence.map(item =>
-        [item.id, item.time, item.tag, item.observation, item.confidence]
+        [
+          item.id,
+          item.timestampSec ?? '',
+          item.time,
+          item.sourceType,
+          item.frameRef,
+          item.observation,
+          item.confidence ?? '',
+        ]
           .map(value => `"${String(value).replaceAll('"', '""')}"`)
           .join(','),
       ),
@@ -74,21 +158,31 @@ export function EvidencePage() {
     const url = URL.createObjectURL(new Blob([body], { type: 'text/csv;charset=utf-8' }))
     const anchor = document.createElement('a')
     anchor.href = url
-    anchor.download = 'evidence-list.csv'
+    anchor.download = `evidence-${jobId ?? 'job'}.csv`
     anchor.click()
-    setTimeout(() => URL.revokeObjectURL(url), 0)
-    setMessage(`已导出 ${evidence.length} 条证据`)
+    window.setTimeout(() => URL.revokeObjectURL(url), 10_000)
+    setMessage(`已导出 ${evidence.length} 条证据（含时间点）`)
   }
 
   const copyCitation = async () => {
     if (!current) return
+    const text = [
+      current.id,
+      current.time ? `@${current.time}` : '（全局观察，无时间点）',
+      current.observation,
+    ].join(' · ')
     try {
-      await navigator.clipboard?.writeText(`${current.id} · ${current.source} · ${current.time}`)
-      setMessage(`${current.id} 已复制到本地引用`)
+      await navigator.clipboard?.writeText(text)
+      setMessage('证据引用已复制')
     } catch {
-      setMessage(`${current.id} 引用：${current.source} · ${current.time}`)
+      setMessage(text)
     }
-    setMoreOpen(false)
+  }
+
+  const sourceLabel = (value: string) => {
+    if (value === '全部') return '全部来源'
+    const found = allEvidence.find(item => item.sourceType === value)
+    return found?.source ?? value
   }
 
   return (
@@ -96,45 +190,23 @@ export function EvidencePage() {
       <PageHeader
         eyebrow="证据"
         title="证据浏览器"
-        description={`每个结论都能回到原始帧、ASR 片段或确定性结果。${jobId ? ` · ${jobId}` : ''}`}
+        description="每条观察都锚定到素材里的一个时刻，可回到当时的画面核对。"
         action={
-          <div className="header-actions">
-            <select aria-label="证据标签" value={tag} onChange={event => setTag(event.target.value)}>
-              <option>全部标签</option>
-              <option>注意力</option>
-              <option>互动</option>
-              <option>讲授</option>
-            </select>
-            <select
-              aria-label="证据来源"
-              value={sourceFilter}
-              onChange={event => setSourceFilter(event.target.value)}
-            >
-              <option>全部来源</option>
-              {sources.map(source => (
-                <option key={source}>{source}</option>
-              ))}
-            </select>
-            <select
-              aria-label="证据区域"
-              value={regionFilter}
-              onChange={event => setRegionFilter(event.target.value)}
-            >
-              <option>全部区域</option>
-              {regions.map(region => (
-                <option key={region}>{region}</option>
-              ))}
-            </select>
-            <select
-              aria-label="复核状态"
-              value={reviewFilter}
-              onChange={event => setReviewFilter(event.target.value)}
-            >
-              <option>全部状态</option>
-              <option>已确认</option>
-              <option>待复核</option>
-              <option>未知</option>
-            </select>
+          <div className="ev-toolbar">
+            {sourceTypes.length > 1 && (
+              <select
+                aria-label="证据来源"
+                value={sourceFilter}
+                onChange={event => setSourceFilter(event.target.value)}
+              >
+                <option value="全部">全部来源</option>
+                {sourceTypes.map(type => (
+                  <option key={type} value={type}>
+                    {sourceLabel(type)}
+                  </option>
+                ))}
+              </select>
+            )}
             <button className="secondary-button" onClick={exportCsv}>
               <IconDownload size={15} />
               导出证据清单
@@ -149,11 +221,16 @@ export function EvidencePage() {
         </div>
       )}
 
-      <div className="evidence-layout">
-        <section className="panel evidence-list">
-          <div className="panel-toolbar">
+      <div className="ev-layout">
+        <section className="panel ev-list">
+          <div className="ev-list-head">
             <b>{evidence.length} 条证据</b>
-            <span className="muted">按时间倒序</span>
+            <button
+              type="button"
+              onClick={() => setOrder(value => (value === 'time' ? 'reverse' : 'time'))}
+            >
+              {order === 'time' ? '按时间正序 ↓' : '按时间倒序 ↑'}
+            </button>
           </div>
           {evidenceQuery.isLoading ? (
             <LoadingState label="正在加载证据…" />
@@ -162,129 +239,153 @@ export function EvidencePage() {
           ) : evidence.length === 0 ? (
             <EmptyState />
           ) : (
-            evidence.map(item => (
-              <button
-                key={item.id}
-                className={current?.id === item.id ? 'evidence-row selected' : 'evidence-row'}
-                onClick={() => {
-                  setSelected(item.id)
-                  window.localStorage.setItem('evidenceclass.selected_evidence', item.id)
-                }}
-              >
-                <div className="evidence-time">
-                  {item.time}
-                  <small>{item.id}</small>
-                </div>
-                <div className="evidence-body">
-                  <div>
-                    <span className="tag">{item.tag}</span>
-                    <span
-                      className={`review-state review-${
-                        item.review === '已确认'
-                          ? 'done'
-                          : item.review === '待复核'
-                            ? 'pending'
-                            : 'unknown'
-                      }`}
-                    >
-                      {item.review}
+            <div className="ev-rows">
+              {evidence.map(item => (
+                <button
+                  key={item.id}
+                  type="button"
+                  className={current?.id === item.id ? 'ev-row is-active' : 'ev-row'}
+                  onClick={() => setSelected(item.id)}
+                >
+                  <span className={item.time ? 'ev-row-time' : 'ev-row-time is-untimed'}>
+                    {item.time || '全局'}
+                  </span>
+                  <span className="ev-row-main">
+                    <span className="ev-row-text">{item.observation}</span>
+                    <span className="ev-row-meta">
+                      <span className="tag">{item.source}</span>
+                      {item.confidence != null && <span>{Math.round(item.confidence * 100)}%</span>}
                     </span>
-                  </div>
-                  <b>{item.observation}</b>
-                  <small>
-                    {item.region} · 置信度 {Math.round(item.confidence * 100)}%
-                  </small>
-                </div>
-                <span className="row-arrow">
-                  <IconChevronRight size={16} />
-                </span>
-              </button>
-            ))
+                  </span>
+                </button>
+              ))}
+            </div>
           )}
         </section>
 
-        <section className="panel evidence-detail">
-          {current ? (
+        <section className="panel ev-detail">
+          {!current ? (
+            <EmptyState />
+          ) : (
             <>
-              <div className="detail-head">
+              <div className="ev-detail-head">
                 <div>
-                  <span className="eyebrow">
-                    {current.id} · {current.source}
-                  </span>
-                  <h2>
-                    {current.time} <span className="tag">{current.tag}</span>
-                  </h2>
+                  <div className="eyebrow">{current.source}</div>
+                  <div className="ev-detail-title">
+                    <span className={current.time ? 'ev-clock' : 'ev-clock is-untimed'}>
+                      {current.time || '全局观察'}
+                    </span>
+                    {current.confidence != null && (
+                      <span className="tag">置信度 {Math.round(current.confidence * 100)}%</span>
+                    )}
+                  </div>
                 </div>
-                <div className="top-action-wrap">
-                  <button
-                    className="icon-button"
-                    aria-label="更多证据操作"
-                    aria-expanded={moreOpen}
-                    onClick={event => {
-                      event.stopPropagation()
-                      setMoreOpen(value => !value)
-                    }}
-                  >
-                    <IconMore size={16} />
+                <div className="ev-detail-actions">
+                  <button className="secondary-button" onClick={copyCitation}>
+                    <IconFileText size={15} />
+                    复制引用
                   </button>
-                  {moreOpen && (
-                    <div className="popover" onClick={event => event.stopPropagation()}>
-                      <button className="text-button" onClick={copyCitation}>
-                        复制证据引用
-                      </button>
-                      <button
-                        className="text-button"
-                        onClick={() => {
-                          setSelected(current.id)
-                          navigate('/reviews')
-                          setMoreOpen(false)
-                        }}
-                      >
-                        提交复核
-                      </button>
-                    </div>
+                  <button
+                    className="secondary-button"
+                    onClick={() => navigate(`/t/${jobId}/reviews?job_id=${jobId}`)}
+                  >
+                    提交复核
+                  </button>
+                </div>
+              </div>
+
+              <div className="ev-locate">
+                <span>
+                  画面时间
+                  <b>{current.time || '整段素材'}</b>
+                </span>
+                {current.frameRef && (
+                  <span>
+                    帧号 <code>{current.frameRef}</code>
+                  </span>
+                )}
+                {assetMime && (
+                  <span>
+                    源素材 <b>{assetMime}</b>
+                  </span>
+                )}
+                <span>
+                  证据编号 <code>{current.id}</code>
+                </span>
+              </div>
+
+              {isVideo && assetUrl ? (
+                <div className="ev-media">
+                  <video
+                    ref={videoRef}
+                    src={assetUrl}
+                    controls
+                    preload="metadata"
+                    data-testid="evidence-video"
+                  />
+                </div>
+              ) : frameUrl ? (
+                <div className="ev-media">
+                  <img src={frameUrl} alt={`证据 ${current.id} 对应的画面`} />
+                </div>
+              ) : (
+                <div className="ev-media">
+                  <div className="ev-media-empty">
+                    <IconImage size={26} />
+                    <span>
+                      {current.time
+                        ? frameState === 'loading'
+                          ? '正在调取画面…'
+                          : '暂时取不到这一时刻的画面'
+                        : '这条是整段素材的全局观察'}
+                    </span>
+                    <small>
+                      {current.time
+                        ? '源素材可能已被清理，或该时间点超出素材长度。'
+                        : '全局观察描述的是整段素材的总体情况，没有对应的单一时刻，因此不提供定位。'}
+                    </small>
+                  </div>
+                </div>
+              )}
+
+              <div className="ev-sections">
+                <section className="ev-section">
+                  <header>
+                    <h3>原始观察</h3>
+                  </header>
+                  <p>{current.observation}</p>
+                </section>
+
+                {current.limitations.length > 0 && (
+                  <section className="ev-section">
+                    <header>
+                      <h3>适用边界</h3>
+                      <span>模型自己声明的不可推断项</span>
+                    </header>
+                    <ul>
+                      {current.limitations.map(item => (
+                        <li key={item}>{item}</li>
+                      ))}
+                    </ul>
+                  </section>
+                )}
+
+                <section className="ev-section">
+                  <header>
+                    <h3>确定性结果</h3>
+                  </header>
+                  {current.deterministic ? (
+                    <p>{current.deterministic}</p>
+                  ) : (
+                    <p className="ev-hint">
+                      指标由分析产物统一计算，不随单条证据返回。请到
+                      <a onClick={() => navigate(`/t/${jobId}/results?job_id=${jobId}`)}> 结果与问答 </a>
+                      查看本次任务的指标。
+                    </p>
                   )}
-                </div>
-              </div>
-
-              <div className="media-frame">
-                <div className="frame-overlay">原始帧 · {current.time}</div>
-                <div className="media-placeholder">
-                  <IconImage size={26} />
-                  <span>证据帧占位 · {current.region}</span>
-                </div>
-                <button
-                  className="play-button"
-                  aria-label="跳转到视频时间点"
-                  onClick={() => setMessage(`已定位到 ${current.time}`)}
-                >
-                  <IconPlay size={15} />
-                </button>
-              </div>
-
-              <div className="legend">
-                <span>
-                  <i className="dot raw" />
-                  原始观察
-                </span>
-                <span>
-                  <i className="dot deterministic" />
-                  确定性结果
-                </span>
-                <span>
-                  <i className="dot explanation" />
-                  LLM 解释
-                </span>
-              </div>
-
-              <div className="evidence-copy">
-                <InfoBlock title="原始观察" text={current.observation} />
-                <InfoBlock title="确定性结果" text={current.deterministic} />
-                <InfoBlock title="LLM 解释 · 仅供参考" text={current.explanation} muted />
+                </section>
               </div>
             </>
-          ) : (
-            <EmptyState />
           )}
         </section>
       </div>

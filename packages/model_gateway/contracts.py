@@ -117,7 +117,14 @@ class VisionObservation(GatewayModel):
     teacher: TeacherObservation
     evidence: list[str] = Field(min_length=1)
     limitations: list[str] = Field(min_length=1)
-    confidence: float = Field(ge=0.0, le=1.0)
+    # 置信度是描述性字段，从不参与指标聚合（见 characterization-matrix 第 11 条：
+    # duration 是唯一聚合权重）。小模型漏输出它是常态。
+    #
+    # 缺省必须是 None（= 未提供），不能是 0.0：0.0 是「模型确信度为 0」这个
+    # 断言，与「模型根本没给」是两回事。早期用 0.0 兜底，界面上就出现
+    # 「置信度 0%」——等于替模型编了一个它从没表达过的判断，写进论文就是
+    # 数据造假。证据侧的 EvidenceItem.confidence 本来就是 float | None。
+    confidence: float | None = Field(default=None, ge=0.0, le=1.0)
 
     @field_validator("evidence", "limitations")
     @classmethod
@@ -217,7 +224,10 @@ class OcrBox(GatewayModel):
 class OcrItem(GatewayModel):
     image_ref: str = Field(min_length=1)
     text: str = Field(min_length=1)
-    confidence: float = Field(ge=0.0, le=1.0)
+    # 置信度是描述性字段，从不参与指标聚合（见 characterization-matrix 第 11 条：
+    # duration 是唯一聚合权重）。小模型漏输出它是常态；缺省 0 表示"未给出置信度"，
+    # 而不是替它编一个可信度——让一个漏字段把整帧观察判死，反而更不可用。
+    confidence: float = Field(default=0.0, ge=0.0, le=1.0)
     box: OcrBox
 
 
@@ -282,6 +292,65 @@ AsrResult = CapabilityResult[AsrOutput]
 OcrResult = CapabilityResult[OcrOutput]
 EmbeddingResult = CapabilityResult[EmbeddingOutput]
 RerankResult = CapabilityResult[RerankOutput]
+
+
+def vision_output_example() -> str:
+    """``VisionOutput`` 的**填写示例**（结构与字段名齐全的完整对象）。
+
+    为什么需要一个示例，而不只给 Schema：GLM 这类只支持 ``json_object`` 的
+    Provider **不做结构校验**，模型只能照着提示词里的文字去理解层级。``VisionOutput``
+    是两层嵌套（``observation.teacher`` 等），实测模型会反复把字段放错层级
+    ——把顶层字段塞进 ``observation``、把 ``observation`` 的字段提到顶层、
+    或者对有必填字段的对象直接输出 ``{}``。换成一份填好的示例后层级一目了然，
+    模型照抄结构、替换数值即可。
+
+    这与 ``local_qwen`` 用 ``_VISION_OUTPUT_TEMPLATE`` 的做法一致：**给模型一个
+    能照着填的样板，比给一份它读不准的 Schema 更可靠**。
+
+    示例里的数值是占位，提示词会明确要求替换为实际观察结果。
+
+    由 ``tests/unit/model_gateway/test_glm_adapter.py``
+    的 ``test_vision_example_stays_valid_against_the_contract`` 保证它与契约同步：
+    契约一改、示例没跟上，那条测试就会失败。
+    """
+
+    import json as _json
+
+    return _json.dumps(
+        {
+            "observation": {
+                "frame_id": "frame-1",
+                "visible_student_count": 0,
+                "focused": 0,
+                "head_down_reading_or_writing": 0,
+                "hand_raised": 0,
+                "discussion": 0,
+                "distracted": 0,
+                "teacher": {
+                    "teaching": False,
+                    "blackboard_writing": False,
+                    "patrolling": False,
+                    "questioning": False,
+                    "organizing_discussion": False,
+                    "guiding_students": False,
+                    "using_slides": False,
+                },
+                "evidence": ["一条你在画面里真正看到的可见事实"],
+                "limitations": ["一条本帧无法判断的内容"],
+            },
+            "regions": [
+                {
+                    "region_id": "front",
+                    "visibility": "visible",
+                    "focus": None,
+                    "interaction": None,
+                }
+            ],
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
 
 
 def vision_output_to_engine_payload(output: VisionOutput) -> dict[str, Any]:

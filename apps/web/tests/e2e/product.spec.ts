@@ -3,7 +3,8 @@ import { expect, test } from '@playwright/test'
 test('task centre exposes the core product workflow', async ({ page }) => {
   await page.goto('/jobs')
   await expect(page.getByRole('heading', { name: '任务中心' })).toBeVisible()
-  await expect(page.getByText('高一数学 · 函数单调性')).toBeVisible()
+  // 任务名同时出现在左侧任务列表与表格里，取第一个断言即可。
+  await expect(page.getByText('高一数学 · 函数单调性').first()).toBeVisible()
   await page.getByRole('link', { name: '新建分析' }).click()
   await expect(page.getByRole('heading', { name: '新建分析' })).toBeVisible()
   await page.getByRole('button', { name: /开始分析/ }).click()
@@ -33,7 +34,12 @@ test('report Q&A persists messages, renders citations, and explains missing evid
   await expect(page.getByText('EV-042').first()).toBeVisible()
   await expect(page.getByText('来源：deterministic/mock')).toBeVisible()
   await page.getByRole('button', { name: /EV-042/ }).first().click()
-  await expect(page.getByRole('heading', { name: '证据浏览器' })).toBeVisible()
+  // 证据引用带 job_id，会被收敛进任务工作台的「证据」页签，而不是独立页面。
+  await expect(page).toHaveURL(/\/t\/[^/]+\/evidence/)
+  await expect(page.getByRole('link', { name: '证据', exact: true })).toHaveAttribute(
+    'aria-current',
+    'page',
+  )
   await page.goto('/results')
   await expect(page.getByLabel('向报告提问')).toBeVisible()
 
@@ -51,8 +57,10 @@ test('task, run, and review actions update the offline state', async ({ page }) 
   await expect(failedRow.getByText('运行中')).toBeVisible()
 
   await page.goto('/runs/job_8f21')
+  await expect(page).toHaveURL(/\/t\/job_8f21\/run/)
   await page.getByRole('button', { name: '取消任务' }).click()
-  await expect(page.getByText('已取消', { exact: true })).toBeVisible()
+  // 任务状态在上下文条与执行面板各出现一次，取第一个断言即可。
+  await expect(page.getByText('已取消', { exact: true }).first()).toBeVisible()
 
   await page.goto('/reviews')
   await page.getByLabel('审核理由').fill('确认该观察与原始帧一致')

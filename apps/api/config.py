@@ -23,10 +23,50 @@ class AppSettings:
     minio_secure: bool = False
     cors_origins: tuple[str, ...] = ("http://127.0.0.1:5173", "http://localhost:5173")
     log_level: str = "INFO"
+    #: API 进程的 uvicorn 访问日志格式。
+    #:
+    #: 默认格式（``INFO:     127.0.0.1:64666 - "GET /api/v1/jobs HTTP/1.1" 200 OK``）
+    #: 没有时间戳，也没有请求耗时——只能看出「有人在问」，看不出「问了多少次、
+    #: 每次多快」。这正是把定时轮询误判成异常刷屏的原因：一条正常的 5 秒轮询和
+    #: 一个坏掉的循环在默认格式下长得完全一样。
+    #:
+    #: 这里补上毫秒时间戳，便于把请求按时间轴对齐。**可用的插值字段只有
+    #: uvicorn 自己注入的这几个**（见 ``uvicorn.logging.AccessFormatter``）：
+    #: ``client_addr`` / ``request_line`` / ``status_code``，加上 logging 自带的
+    #: ``levelprefix`` / ``asctime`` / ``process`` / ``thread`` 等。耗时字段在
+    #: 部分 uvicorn 版本里不存在，写进格式串会让每条访问日志变成
+    #: ``ValueError: Formatting field not found in record``——日志没格式化成功，
+    #: 还要额外吐一段堆栈。需要耗时请用下面的 ``timed_access_log`` 方案。
+    access_log_format: str = (
+        '%(levelprefix)s %(asctime)s %(client_addr)s - "%(request_line)s" %(status_code)s'
+    )
     queue_max_queued_per_workspace: int = 8
     queue_max_total_weight: int = 240
     queue_max_task_seconds: int = 3_600
     metrics_enabled: bool = True
+    #: 本地模式没有邮件服务：开启后「忘记密码」的验证码会直接随响应返回，
+    #: 界面据此提示用户。生产环境必须保持关闭（默认关闭），否则任何人都能
+    #: 重置他人密码。
+    expose_reset_code: bool = False
+    #: 单个用户可拥有的工作空间上限。
+    max_workspaces_per_user: int = 20
+    # —— 重试策略 ——
+    #: 一个任务最多尝试几次（含首次）。达到上限后不再自动重试，转为等待人工处理。
+    max_attempts: int = 3
+    #: 自动重试的退避基准秒数，按 2^(attempt-1) 递增后用 retry_max_delay 封顶。
+    retry_base_delay_seconds: float = 2.0
+    #: 退避上限，避免等待过久。
+    retry_max_delay_seconds: float = 30.0
+    #: 图内单次运行允许的工具重试预算。
+    agent_tool_retries: int = 2
+    #: 图内单次运行允许的模型重试预算。
+    agent_model_retries: int = 1
+
+    @property
+    def retry_enabled(self) -> bool:
+        """是否允许自动重试。手动模式由人驱动，不做自动重试。"""
+
+        return self.max_attempts > 1 and self.worker_mode != "manual"
 
     @classmethod
     def from_env(cls) -> AppSettings:
@@ -58,6 +98,10 @@ class AppSettings:
                 if item.strip()
             ),
             log_level=os.getenv("EVIDENCECLASS_LOG_LEVEL", "INFO").upper(),
+            access_log_format=os.getenv(
+                "EVIDENCECLASS_ACCESS_LOG_FORMAT",
+                AppSettings.access_log_format,
+            ),
             queue_max_queued_per_workspace=max(
                 1, int(os.getenv("EVIDENCECLASS_QUEUE_MAX_QUEUED", "8"))
             ),
@@ -66,4 +110,21 @@ class AppSettings:
                 1, int(os.getenv("EVIDENCECLASS_QUEUE_MAX_TASK_SECONDS", "3600"))
             ),
             metrics_enabled=os.getenv("EVIDENCECLASS_METRICS_ENABLED", "1") == "1",
+            expose_reset_code=os.getenv("EVIDENCECLASS_EXPOSE_RESET_CODE", "0") == "1",
+            max_workspaces_per_user=max(
+                1, int(os.getenv("EVIDENCECLASS_MAX_WORKSPACES", "20"))
+            ),
+            max_attempts=max(1, int(os.getenv("EVIDENCECLASS_MAX_ATTEMPTS", "3"))),
+            retry_base_delay_seconds=max(
+                0.0, float(os.getenv("EVIDENCECLASS_RETRY_BASE_DELAY_SECONDS", "2"))
+            ),
+            retry_max_delay_seconds=max(
+                0.0, float(os.getenv("EVIDENCECLASS_RETRY_MAX_DELAY_SECONDS", "30"))
+            ),
+            agent_tool_retries=max(
+                0, int(os.getenv("EVIDENCECLASS_AGENT_TOOL_RETRIES", "2"))
+            ),
+            agent_model_retries=max(
+                0, int(os.getenv("EVIDENCECLASS_AGENT_MODEL_RETRIES", "1"))
+            ),
         )

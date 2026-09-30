@@ -1,6 +1,29 @@
 export type JobStatus = 'QUEUED' | 'RUNNING' | 'NEEDS_REVIEW' | 'SUCCEEDED' | 'FAILED' | 'CANCELLED'
 export type AnalysisMode = 'IMAGE' | 'VIDEO' | 'STRUCTURED'
 
+/**
+ * 失败的结构化描述。由后端失败目录产出，界面按 `action` 渲染处置方式，
+ * 不自行猜测「大概是素材的问题」。
+ */
+export type JobFailureAction =
+  | 'RETRY'
+  | 'WAIT_AND_RETRY'
+  | 'FIX_MEDIA'
+  | 'FIX_INPUT'
+  | 'RESTART_TO_HEAL'
+  | 'CONTACT_SUPPORT'
+  | 'NONE'
+
+export type JobFailure = {
+  code: string
+  category?: string
+  retryable?: boolean
+  action?: JobFailureAction
+  hint?: string
+  stage?: string
+  message?: string
+}
+
 export type Job = {
   id: string
   title: string
@@ -10,6 +33,10 @@ export type Job = {
   createdAt: string
   duration?: string
   error?: string
+  /** 结构化的失败信息；老记录只有 error 时该字段缺省。 */
+  failure?: JobFailure
+  /** 当前是第几次尝试（1 起算）；大于 1 说明发生了自动重试。 */
+  attempt?: number
   evidenceCount: number
 }
 
@@ -25,15 +52,26 @@ export type AgentStep = {
 
 export type Evidence = {
   id: string
+  /** 时钟读数 ``mm:ss``；空串表示这条证据没有时间点（整段素材的全局观察）。 */
   time: string
+  /** 证据对应的秒数；界面据此向 /jobs/{id}/frames 取原始画面并定位播放器。 */
+  timestampSec: number | null
+  timeEndSec: number | null
+  /** 原始来源类型（observation / asr_transcript / ocr_text / …），用于筛选。 */
+  sourceType: string
   source: string
+  /** 证据来自哪一帧或哪一段的内部编号，作为定位信息展示。 */
+  frameRef: string
   tag: string
   region: string
   review: '已确认' | '待复核' | '未知'
   observation: string
   deterministic: string
+  /** 模型自己给出的适用边界，逐条展示。 */
+  limitations: string[]
   explanation: string
-  confidence: number
+  /** 模型未给置信度时为 null，界面显示「未提供」而不是 0%。 */
+  confidence: number | null
 }
 
 export type Citation = {

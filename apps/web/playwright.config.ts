@@ -13,6 +13,12 @@ export default defineConfig({
   // runner starts `vite` on 5173, so every `page.goto` failed before a test
   // could exercise the product.
   use: { baseURL: 'http://127.0.0.1:5173', trace: 'retain-on-failure' },
-  webServer: { command: 'npm run dev -- --host 127.0.0.1', port: 5173, reuseExistingServer: true },
+  // 直接调 node 跑 vite，不经 npm：npm 在某些环境（例如未进 PATH 的终端、
+  // 沙箱）里不可用，webServer 会一直等到超时，表现为"测试卡住"。
+  webServer: {
+    command: 'node node_modules/vite/bin/vite.js --host 127.0.0.1 --port 5173',
+    port: 5173,
+    reuseExistingServer: true,
+  },
   projects: [{ name: 'chromium', use: { ...devices['Desktop Chrome'] } }]
 })
