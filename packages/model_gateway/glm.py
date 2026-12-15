@@ -247,7 +247,9 @@ def _clamp_tokens(requested: int, limit: int | None) -> int:
     return max(1, min(int(requested), int(limit)))
 
 
-def _inline_schema_refs(schema: Any, *, _defs: dict[str, Any] | None = None, _depth: int = 0) -> Any:
+def _inline_schema_refs(
+    schema: Any, *, _defs: dict[str, Any] | None = None, _depth: int = 0
+) -> Any:
     """把 ``$defs`` / ``$ref`` 展开成自包含的 Schema。
 
     GLM 的 ``json_object`` 模式**不做结构校验**，模型只能照着提示词里的那段文本

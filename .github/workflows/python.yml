@@ -74,6 +74,9 @@ jobs:
       MINIO_SECRET_KEY: evidenceclass-ci-secret
       MINIO_BUCKET: evidenceclass-ci
       MINIO_SECURE: "false"
+      # Celery 任务的 worker 按这个变量挑对象存储后端；不设就退回内存实现，
+      # 测试写进 MinIO 的素材它读不到。
+      EVIDENCECLASS_OBJECT_STORE: minio
       RUN_STAGE3_INFRA_TESTS: "1"
       RUN_STAGE6_PGVECTOR_TESTS: "1"
       RUN_STAGE8_CELERY_TESTS: "1"

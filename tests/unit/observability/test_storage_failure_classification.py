@@ -48,7 +48,9 @@ def test_file_store_writes_paths_longer_than_max_path(tmp_path):
 
     store = FileObjectStore(tmp_path)
     key = "/".join(["workspaces", "w" * 36, "jobs", "j" * 36, "artifacts", "r" * 40, "a" * 36])
-    meta_length = len(os.path.join(str(store.root), key.replace("/", os.sep))) + len(".meta.json.tmp")
+    meta_length = len(os.path.join(str(store.root), key.replace("/", os.sep))) + len(
+        ".meta.json.tmp"
+    )
     if meta_length <= 260:
         key = f"{key}/{'x' * (260 - meta_length + 24)}"
 

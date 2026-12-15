@@ -275,7 +275,7 @@ class LocalQwen35Adapter:
             return VisionResult(metadata=metadata, parsed=parsed)
 
         raise SemanticValidationError(
-            "local Qwen output crossed a semantic boundary after %d attempts" % _VISION_ATTEMPTS,
+            f"local Qwen output crossed a semantic boundary after {_VISION_ATTEMPTS} attempts",
             raw_response_ref=raw_response_ref,
         ) from last_error
 
@@ -414,9 +414,8 @@ def _scan_brackets(text: str) -> tuple[list[str], bool]:
             stack.append("}")
         elif char == "[":
             stack.append("]")
-        elif char in "}]":
-            if stack:
-                stack.pop()
+        elif char in "}]" and stack:
+            stack.pop()
     return stack, in_string
 
 
@@ -445,9 +444,7 @@ def _truncation_candidates(body: str, limit: int = 400) -> list[int]:
             in_string = True
             # 半截字符串从起始引号前切掉，免得留下没有收尾引号的片段。
             positions.add(index)
-        elif char in "]}":
-            positions.add(index + 1)
-        elif _is_value_char(char) and not _is_value_char(following):
+        elif char in "]}" or _is_value_char(char) and not _is_value_char(following):
             positions.add(index + 1)
     return sorted(positions, reverse=True)[:limit]
 
@@ -515,7 +512,8 @@ def _vision_prompt(instruction: str, *, retry: bool) -> str:
         (
             "Do not infer identity, emotion, ability, diagnosis, discipline, or whole-lesson "
         ),
-        "quality. Omit the optional regions property entirely. Use this exact shape and key order: ",
+        "quality. Omit the optional regions property entirely. "
+        "Use this exact shape and key order: ",
         _VISION_OUTPUT_TEMPLATE,
         (
             " limitations must contain exactly one short string. evidence must contain at most "

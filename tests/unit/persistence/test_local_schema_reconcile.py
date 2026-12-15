@@ -51,7 +51,8 @@ def _legacy_database(tmp_path):
         connection.exec_driver_sql(
             "INSERT INTO evidence_items (job_id, evidence_id, source_ref, fact, limitations,"
             " source_type, confidence, schema_version, id)"
-            " VALUES ('job-1', 'E-legacy', '1', '旧证据', '[]', 'video', 0, 'contracts.v0.1', 'row-1')"
+            " VALUES ('job-1', 'E-legacy', '1', '旧证据', '[]', 'video', 0, "
+            "'contracts.v0.1', 'row-1')"
         )
     return engine
 
@@ -153,7 +154,7 @@ def _database_missing_provenance(tmp_path):
     with engine.begin() as connection:
         for column in _PROVENANCE_COLUMNS:
             connection.exec_driver_sql(
-                "ALTER TABLE evidence_items DROP COLUMN %s" % column
+                f"ALTER TABLE evidence_items DROP COLUMN {column}"
             )
     return engine
 

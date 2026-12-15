@@ -107,7 +107,6 @@ from packages.model_gateway.egress import (
     egress_policy_scope,
     guard_external_call,
     is_external_provider,
-    is_loopback_endpoint,
 )
 from packages.object_storage.service import (
     ObjectStorageService,
@@ -169,8 +168,8 @@ from packages.persistence.policies import (
     set_egress_policy,
     set_models,
 )
-from packages.persistence.retention import DEFAULT_JOB_RETENTION, job_deletion_surfaces
 from packages.persistence.recovery import reclaim_interrupted_runs
+from packages.persistence.retention import DEFAULT_JOB_RETENTION, job_deletion_surfaces
 from packages.persistence.roles import Role, role_allows
 
 logger = logging.getLogger(__name__)

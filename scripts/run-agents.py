@@ -122,6 +122,7 @@ def main() -> int:
 
     load_env_local()
 
+    from apps.worker.runtime_bootstrap import build_chat_model, build_vision_model
     from packages.agent_runtime.agents import (
         CalculatorAgent,
         NarratorAgent,
@@ -132,10 +133,8 @@ def main() -> int:
     from packages.agent_runtime.perception_tools import (
         ComputeMetricsRequest,
         ComputeMetricsResult,
-        ObserveFramesRequest,
     )
     from packages.evidence_engine.result_builder import build_result
-    from apps.worker.runtime_bootstrap import build_chat_model, build_vision_model
 
     # ---------------------------------------------------------------- 素材
     tmp = args.out / "_frames"

@@ -272,8 +272,9 @@ def _adapter_cache_key(
         weight_path = os.getenv("LOCAL_QWEN_MODEL_PATH", "").strip()
         return (spec.provider, f"{spec.id}@{weight_path}", capability)
     if spec.provider in {OPENAI_COMPATIBLE_PROVIDER, OPENAI_COMPATIBLE_LOOPBACK_PROVIDER}:
-        target = f"{connection.base_url if connection else ''}|{connection.model if connection else ''}"
-        return (spec.provider, f"{spec.id}@{target}", capability)
+        base_url = connection.base_url if connection else ""
+        model = connection.model if connection else ""
+        return (spec.provider, f"{spec.id}@{base_url}|{model}", capability)
     return (spec.provider, spec.id, capability)
 
 

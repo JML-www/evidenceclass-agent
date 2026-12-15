@@ -214,7 +214,8 @@ _FAILURE_SPECS: dict[str, FailureSpec] = {
         True,
         RETRY,
         ACTION_RESTART_TO_HEAL,
-        "本机存储读写失败：请检查磁盘剩余空间、对象目录权限，以及路径长度（Windows 上限 260 字符）。修复后重新运行即可。",
+        "本机存储读写失败：请检查磁盘剩余空间、对象目录权限，"
+        "以及路径长度（Windows 上限 260 字符）。修复后重新运行即可。",
     ),
     # —— 队列与依赖 ——
     "BROKER_UNAVAILABLE": _spec(

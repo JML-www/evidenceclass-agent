@@ -19,7 +19,7 @@ from apps.api import main as api_main
 from packages.agent_runtime.claim_extraction import claims_from_answer
 from packages.agent_runtime.verifier import ClaimVerifier
 from packages.persistence import Base
-from packages.persistence.models import AnalysisJob, Conversation, EvidenceItem, MediaAsset
+from packages.persistence.models import AnalysisJob, EvidenceItem, MediaAsset
 
 
 @pytest.fixture()

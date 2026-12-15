@@ -46,7 +46,11 @@ def _build(tmp_path, *, role: str = "OWNER"):
     user_id, workspace_id = uuid4(), uuid4()
     with sessions() as session, session.begin():
         session.add(
-            User(id=user_id, email="models@example.test", password_hash=hash_password("correct horse"))
+            User(
+                id=user_id,
+                email="models@example.test",
+                password_hash=hash_password("correct horse"),
+            )
         )
         session.flush()
         session.add(Workspace(id=workspace_id, name="Models", owner_id=user_id))

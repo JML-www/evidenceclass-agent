@@ -75,3 +75,7 @@ extend-exclude = ["packages/persistence/migrations/versions"]
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM"]
 ignore = ["B008"]
+
+[tool.ruff.lint.per-file-ignores]
+# 走查与冒烟脚本内嵌长段 JS / 命令行示例，行宽不是这里的约束；其余规则照常检查。
+"scripts/*.py" = ["E501"]

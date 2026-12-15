@@ -102,9 +102,9 @@ def test_request_duration_middleware_logs_path_and_latency(caplog):
     轮询，几十毫秒且连续不断才是问题。没有耗时这一维，两者无法区分。
     """
 
-    from packages.persistence import create_db_engine, make_session_factory
     from apps.api.main import create_app
     from packages.object_storage.store import InMemoryObjectStore
+    from packages.persistence import create_db_engine, make_session_factory
 
     with tempfile.TemporaryDirectory() as tmp:
         database = Path(tmp) / "log.db"
@@ -120,9 +120,11 @@ def test_request_duration_middleware_logs_path_and_latency(caplog):
             session_factory=sessions,
             object_store=InMemoryObjectStore(),
         )
-        with caplog.at_level(logging.INFO, logger="apps.api.main"):
-            with TestClient(app) as client:
-                assert client.get("/health/live").status_code in (200, 404)
+        with (
+            caplog.at_level(logging.INFO, logger="apps.api.main"),
+            TestClient(app) as client,
+        ):
+            assert client.get("/health/live").status_code in (200, 404)
         # 显式释放连接再离开临时目录。Windows 上只要还有一个池化连接开着，
         # TemporaryDirectory 清理就会报 WinError 32——表现为「测试失败」，
         # 实际是测试自己没还资源。断言一条都没改。

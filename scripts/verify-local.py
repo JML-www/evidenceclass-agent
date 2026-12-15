@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """在独立端口用**当前源码**起一个 API，再用浏览器把完整链路走一遍。
 
 为什么需要它：正在运行的 8000 可能是修改前启动的旧进程，验证不了新代码。
@@ -10,15 +9,10 @@
 
 判定标准：步骤全部 OK、控制台错误 0、4xx/5xx 为 0。
 """
-import io
 import json
 import os
-import random
-import re
-import shutil
 import socket
 import sqlite3
-import string
 import subprocess
 import sys
 import time
@@ -30,13 +24,13 @@ WEB = os.path.join(ROOT, 'apps', 'web')
 PY = os.path.join(ROOT, '.venv', 'Scripts', 'python.exe')
 PY_WB = r'C:\Users\王子豪\.workbuddy\binaries\python\versions\3.13.12\python.exe'
 PORT = 8010
-BASE = 'http://127.0.0.1:%d' % PORT
+BASE = f'http://127.0.0.1:{PORT}'
 # 每轮用一个新的库文件，并且**不删除任何文件**：沙箱对删除有批量保护，
 # 连单删一个 sqlite 文件都会被判为「批量操作」而让整个脚本中止（踩过一次）。
 # 这些库都落在 runs/ui-walkthrough/ 下，体积很小，可以随时手工清理。
 OUT_DIR = os.path.join(ROOT, 'runs', 'ui-walkthrough')
 os.makedirs(OUT_DIR, exist_ok=True)
-TMP_DB = os.path.join(OUT_DIR, 'verify-%s.db' % time.strftime('%Y%m%d-%H%M%S'))
+TMP_DB = os.path.join(OUT_DIR, 'verify-{}.db'.format(time.strftime('%Y%m%d-%H%M%S')))
 
 # 走查用哪种素材。--video 会先用 ffmpeg 合成一段测试视频，目的是验证
 # 「多帧 → 每条证据带不同时间点 → 播放器定位」这条视频专属链路。
@@ -81,7 +75,9 @@ def child_env():
 
     env_file = os.path.join(ROOT, '.env.local')
     loaded = 0
-    for line in io.open(env_file, encoding='utf-8').read().splitlines():
+    with open(env_file, encoding='utf-8') as _fh:
+        _env_lines = _fh.read().splitlines()
+    for line in _env_lines:
         line = line.strip()
         if not line or line.startswith('#') or '=' not in line:
             continue
@@ -91,7 +87,7 @@ def child_env():
             value = value[1:-1]
         env[key] = value
         loaded += 1
-    log('  已载入 .env.local：%d 项' % loaded)
+    log(f'  已载入 .env.local：{loaded} 项')
 
     env['EVIDENCECLASS_WORKER_MODE'] = 'inline'
     env['EVIDENCECLASS_OBJECT_STORE'] = 'memory'
@@ -104,28 +100,27 @@ def child_env():
 
 # ---------------------------------------------------------------- 1 起服务
 log('=' * 62)
-log('  用当前源码起独立实例（端口 %d）' % PORT)
+log(f'  用当前源码起独立实例（端口 {PORT}）')
 log('=' * 62)
 
 if port_open(PORT):
-    log('  端口 %d 已被占用，先结束它' % PORT)
+    log(f'  端口 {PORT} 已被占用，先结束它')
 
-log('  验证数据库: %s' % os.path.basename(TMP_DB))
+log(f'  验证数据库: {os.path.basename(TMP_DB)}')
 
 if MEDIA_MODE == 'video':
     if not os.path.exists(FFMPEG):
-        log('  找不到 ffmpeg（%s），无法做视频走查' % FFMPEG)
+        log(f'  找不到 ffmpeg（{FFMPEG}），无法做视频走查')
         sys.exit(1)
     SAMPLE_MEDIA = make_sample_video()
-    log('  已合成测试视频: %s (%.1f KB)'
-        % (os.path.basename(SAMPLE_MEDIA), os.path.getsize(SAMPLE_MEDIA) / 1024))
-log('  素材模式: %s' % MEDIA_MODE)
+    log(f'  已合成测试视频: {os.path.basename(SAMPLE_MEDIA)} ({os.path.getsize(SAMPLE_MEDIA) / 1024:.1f} KB)')
+log(f'  素材模式: {MEDIA_MODE}')
 
 env = child_env()
 api = subprocess.Popen(
     [PY, '-m', 'uvicorn', 'apps.api.main:app', '--host', '127.0.0.1', '--port', str(PORT)],
     cwd=ROOT, env=env,
-    stdout=io.open(os.path.join(ROOT, 'runs', '_fresh-api.log'), 'w', encoding='utf-8'),
+    stdout=open(os.path.join(ROOT, 'runs', '_fresh-api.log'), 'w', encoding='utf-8'),  # noqa: SIM115
     stderr=subprocess.STDOUT,
     creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
 
@@ -141,7 +136,7 @@ for _ in range(50):
             pass
     time.sleep(1.5)
 
-log('  服务就绪: %s' % ready)
+log(f'  服务就绪: {ready}')
 if not ready:
     api.terminate()
     sys.exit(1)
@@ -151,7 +146,7 @@ with OPENER.open(BASE + '/openapi.json', timeout=10) as response:
     spec = json.load(response)
 paths = spec.get('paths', {})
 has_blob = any('blob' in p for p in paths)
-log('  路由总数: %d | 含上传写入接口: %s' % (len(paths), has_blob))
+log(f'  路由总数: {len(paths)} | 含上传写入接口: {has_blob}')
 if not has_blob:
     log('  !! 当前源码里没有上传写入接口，验证无意义')
     api.terminate()
@@ -197,12 +192,13 @@ try:
     connection.close()
     log('  已合并验证数据库的 WAL')
 except Exception as error:  # noqa: BLE001
-    log('  WAL 合并跳过：%s' % error)
+    log(f'  WAL 合并跳过：{error}')
 
 report = os.path.join(ROOT, 'runs', 'ui-walkthrough', 'report.txt')
 if os.path.exists(report):
     log()
     log('=' * 62)
-    log('  走查报告（%s）' % report)
+    log(f'  走查报告（{report}）')
     log('=' * 62)
-    log(io.open(report, encoding='utf-8').read())
+    with open(report, encoding='utf-8') as _fh:
+        log(_fh.read())

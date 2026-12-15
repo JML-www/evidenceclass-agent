@@ -133,7 +133,11 @@ def test_uses_json_object_mode_and_puts_the_schema_in_the_prompt():
     剩下的字段完整性由我们自己的 model_validate 兜底。
     """
 
-    schema = {"type": "object", "properties": {"answer": {"type": "string"}}, "required": ["answer"]}
+    schema = {
+        "type": "object",
+        "properties": {"answer": {"type": "string"}},
+        "required": ["answer"],
+    }
     adapter, completions = _adapter('{"answer":"ok"}')
     adapter.chat(_chat_request(schema))
 

@@ -85,7 +85,7 @@ def main() -> int:
     print(f"[素材] {image.name} {len(payload_bytes) // 1024} KB")
 
     # 起服务（与 ui_driver 同一套：同一进程内起、跑完关）
-    log = open(ROOT / "runs" / "smoke-image.log", "w", encoding="utf-8")
+    log = open(ROOT / "runs" / "smoke-image.log", "w", encoding="utf-8")  # noqa: SIM115
     proc = subprocess.Popen(
         [sys.executable, "-m", "uvicorn", "apps.api.main:app", "--host", "127.0.0.1", "--port", str(PORT)],
         cwd=ROOT,

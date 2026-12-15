@@ -32,6 +32,7 @@ from packages.evidence_engine.renderers import (
     render_json,
     render_markdown,
 )
+from packages.evidence_engine.service import EngineInputError
 from packages.media_pipeline.audio import AsrPipeline, AudioExtractor, EnergyVadChunker
 from packages.media_pipeline.ocr import OcrPipeline
 from packages.media_pipeline.probe import SafeMediaProbe
@@ -1078,7 +1079,7 @@ class RuntimeWorker:
                 .limit(1)
             )
             if job is None or asset is None:
-                raise ValueError(f"{mode} analysis requires one uploaded source asset")
+                raise EngineInputError(f"{mode} analysis requires one uploaded source asset")
             workspace_id = job.workspace_id
             asset_id = asset.id
             asset_mime = asset.mime
@@ -1332,7 +1333,7 @@ class RuntimeWorker:
                 .limit(1)
             )
             if job is None or asset is None:
-                raise ValueError("structured analysis requires one uploaded source asset")
+                raise EngineInputError("structured analysis requires one uploaded source asset")
             workspace_id = job.workspace_id
             asset_id = asset.id
             asset_mime = asset.mime

@@ -35,7 +35,8 @@ def render_html(result: dict[str, Any]) -> str:
     )
     action_items = (
         "".join(
-            "<li><strong>{} · {}（{}）</strong><p>{}</p><p class=\"retest\">复测：{}</p></li>".format(
+            "<li><strong>{} · {}（{}）</strong><p>{}</p>"
+            '<p class="retest">复测：{}</p></li>'.format(
                 escape(action["actionId"]),
                 escape(metric_label(action["metricKey"])),
                 escape(display_value(action["currentValue"], "%")),

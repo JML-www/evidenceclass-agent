@@ -70,11 +70,11 @@ def reconcile_sqlite_schema(engine: sa.Engine) -> list[str]:
         ]
         if drifted:
             detail = ", ".join(
-                "%s → %s" % (column.name, "可空" if column.nullable else "非空")
+                "{} → {}".format(column.name, "可空" if column.nullable else "非空")
                 for column in drifted
             )
             _rebuild_table(engine, table)
-            message = "校正表 %s 的列约束：%s" % (table.name, detail)
+            message = f"校正表 {table.name} 的列约束：{detail}"
             logger.warning("sqlite schema reconcile: %s", message)
             applied.append(message)
             # 表已被重建，缓存作废，重新读取真实结构再判断缺列。
@@ -89,9 +89,9 @@ def reconcile_sqlite_schema(engine: sa.Engine) -> list[str]:
                 continue
             note = _add_column(engine, table, column)
             if note is None:
-                unresolved.append("%s.%s" % (table.name, column.name))
+                unresolved.append(f"{table.name}.{column.name}")
                 continue
-            message = "补建表 %s 的缺失列：%s" % (table.name, note)
+            message = f"补建表 {table.name} 的缺失列：{note}"
             logger.warning("sqlite schema reconcile: %s", message)
             applied.append(message)
 
@@ -99,8 +99,7 @@ def reconcile_sqlite_schema(engine: sa.Engine) -> list[str]:
         # 启动期炸，而不是等到用户上传视频才炸。这一步的意义就在于把
         # 「运行几十分钟后报 OperationalError」提前成「启动时说清哪张表缺哪列」。
         raise RuntimeError(
-            "SQLite 结构自愈未能补齐以下列，请改用 Alembic 迁移：%s"
-            % ", ".join(unresolved)
+            "SQLite 结构自愈未能补齐以下列，请改用 Alembic 迁移：{}".format(", ".join(unresolved))
         )
 
     return applied
@@ -120,16 +119,12 @@ def _add_column(engine: sa.Engine, table: sa.Table, column: sa.Column) -> str | 
     """
 
     type_ddl = column.type.compile(dialect=engine.dialect)
-    clause = "ALTER TABLE %s ADD COLUMN %s %s" % (
-        _quote(table.name),
-        _quote(column.name),
-        type_ddl,
-    )
-    detail = "%s %s" % (column.name, type_ddl)
+    clause = f"ALTER TABLE {_quote(table.name)} ADD COLUMN {_quote(column.name)} {type_ddl}"
+    detail = f"{column.name} {type_ddl}"
 
     default_ddl = _constant_default_ddl(column)
     if default_ddl is not None:
-        clause += " DEFAULT %s" % default_ddl
+        clause += f" DEFAULT {default_ddl}"
         if not column.nullable:
             # 有默认值的非空列可以直接补建：SQLite 会用该默认值回填已有行。
             # NOT NULL 必须和 DEFAULT 一起加上，否则补出来的是可空列，下一轮
@@ -193,7 +188,7 @@ def _literal(value: object) -> str:
     if isinstance(value, (int, float)):
         return repr(value)
     escaped = str(value).replace("'", "''")
-    return "'%s'" % escaped
+    return f"'{escaped}'"
 
 
 def _table_is_empty(engine: sa.Engine, table: sa.Table) -> bool:
@@ -215,7 +210,7 @@ def _rebuild_table(engine: sa.Engine, table: sa.Table) -> None:
     直接抛 ``NoReferencedTableError``。
     """
 
-    staging_name = "%s__reconcile" % table.name
+    staging_name = f"{table.name}__reconcile"
     ddl = str(CreateTable(table).compile(engine)).strip()
     body = ddl[ddl.index("(") :]
 
@@ -224,9 +219,9 @@ def _rebuild_table(engine: sa.Engine, table: sa.Table) -> None:
         connection.exec_driver_sql("PRAGMA foreign_keys=OFF")
         connection.exec_driver_sql("PRAGMA legacy_alter_table=ON")
         try:
-            connection.exec_driver_sql("DROP TABLE IF EXISTS %s" % _quote(staging_name))
+            connection.exec_driver_sql(f"DROP TABLE IF EXISTS {_quote(staging_name)}")
             connection.exec_driver_sql(
-                "CREATE TABLE %s %s" % (_quote(staging_name), body)
+                f"CREATE TABLE {_quote(staging_name)} {body}"
             )
             # 以建好的临时表为准取列名（同一连接上读 PRAGMA，另开连接看不到
             # 未提交的 CREATE TABLE）。两边不一致时取交集，才不会拼出引用
@@ -234,7 +229,7 @@ def _rebuild_table(engine: sa.Engine, table: sa.Table) -> None:
             staging_columns = {
                 row[1]
                 for row in connection.exec_driver_sql(
-                    "PRAGMA table_info(%s)" % _quote(staging_name)
+                    f"PRAGMA table_info({_quote(staging_name)})"
                 ).fetchall()
             }
             shared = [
@@ -243,18 +238,12 @@ def _rebuild_table(engine: sa.Engine, table: sa.Table) -> None:
             column_list = ", ".join(_quote(name) for name in shared)
             if column_list:
                 connection.exec_driver_sql(
-                    "INSERT INTO %s (%s) SELECT %s FROM %s"
-                    % (
-                        _quote(staging_name),
-                        column_list,
-                        column_list,
-                        _quote(table.name),
-                    )
+                    f"INSERT INTO {_quote(staging_name)} ({column_list}) "
+                    f"SELECT {column_list} FROM {_quote(table.name)}"
                 )
-            connection.exec_driver_sql("DROP TABLE %s" % _quote(table.name))
+            connection.exec_driver_sql(f"DROP TABLE {_quote(table.name)}")
             connection.exec_driver_sql(
-                "ALTER TABLE %s RENAME TO %s"
-                % (_quote(staging_name), _quote(table.name))
+                f"ALTER TABLE {_quote(staging_name)} RENAME TO {_quote(table.name)}"
             )
             # 索引随旧表一起 DROP 了，按 metadata 重建。
             for index in table.indexes:
@@ -265,4 +254,4 @@ def _rebuild_table(engine: sa.Engine, table: sa.Table) -> None:
 
 
 def _quote(identifier: str) -> str:
-    return '"%s"' % identifier.replace('"', '""')
+    return '"{}"'.format(identifier.replace('"', '""'))

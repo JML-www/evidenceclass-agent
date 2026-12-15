@@ -174,11 +174,11 @@ class AgentLoop(ABC):
         context: dict[str, Any],
         history: Sequence[Round],
         raw: str,
-    ) -> "Decision":
+    ) -> Decision:
         ...
 
     @abstractmethod
-    def act(self, decision: "Decision", context: dict[str, Any]) -> Any:
+    def act(self, decision: Decision, context: dict[str, Any]) -> Any:
         ...
 
     @abstractmethod
@@ -235,7 +235,8 @@ class ObserverAgent(AgentLoop):
         ' "evidence": ["three students in the front rows have a hand up"]},'
         '{"label": "standing", "count": null, "regions": [], "confidence": null,'
         ' "evidence": ["no student is standing in this frame"]},'
-        '{"label": "reading_or_writing_visible", "count": 20, "regions": ["middle"], "confidence": 0.5,'
+        '{"label": "reading_or_writing_visible", "count": 20, '
+        '"regions": ["middle"], "confidence": 0.5,'
         ' "evidence": ["most students are looking down at books or notebooks"]},'
         '{"label": "group_discussion_visible", "count": null, "regions": [], "confidence": null,'
         ' "evidence": ["students sit individually, no group discussion visible"]},'
@@ -290,7 +291,9 @@ class ObserverAgent(AgentLoop):
             + self.SHAPE_EXAMPLE
         )
         return Decision(
-            "observe_frames", {"frame_limit": len(frames), "instruction": instruction}, "首轮全量观察"
+            "observe_frames",
+            {"frame_limit": len(frames), "instruction": instruction},
+            "首轮全量观察",
         )
 
     def act(self, decision: Decision, context: dict[str, Any]) -> ObserveFramesResult:
@@ -358,7 +361,9 @@ class CalculatorAgent(AgentLoop):
                 if isinstance(value, (int, float)) and not isinstance(value, bool):
                     raise DecisionRejected(f"计算者不能提供数值：{key}={value}")
             return Decision("compute_metrics", {"metrics": metrics}, data["why"])
-        return Decision("compute_metrics", {"metrics": list(CALCULABLE_METRICS)}, "策略：算全部可算指标")
+        return Decision(
+            "compute_metrics", {"metrics": list(CALCULABLE_METRICS)}, "策略：算全部可算指标"
+        )
 
     def act(self, decision: Decision, context: dict[str, Any]) -> Any:
         payload = context.get("structured_payload")

@@ -1,3 +1,4 @@
+import json
 from contextlib import nullcontext
 
 import pytest
@@ -116,7 +117,7 @@ def test_extract_json_object_accepts_prose_and_fences_and_truncation():
 
 
 def test_extract_json_object_rejects_text_without_an_object():
-    with pytest.raises(Exception):
+    with pytest.raises(json.JSONDecodeError):
         _extract_json_object("The image shows a classroom.")
 
 

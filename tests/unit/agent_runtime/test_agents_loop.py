@@ -52,7 +52,10 @@ def test_observer_retries_with_narrower_task_when_counts_are_unusable():
                 backend="fake",
                 observations=[
                     ObservationRecord(
-                        asset_ref="frame-0", timestamp_ms=0, visible_person_count=30, label_counts={}
+                        asset_ref="frame-0",
+                        timestamp_ms=0,
+                        visible_person_count=30,
+                        label_counts={},
                     )
                 ],
             )
@@ -139,7 +142,9 @@ def test_calculator_is_rejected_when_the_model_smuggles_a_number():
 def test_calculator_is_rejected_for_unknown_metric_names():
     agent = CalculatorAgent(
         lambda request: _result(),
-        decide_with_model=lambda _prompt: '{"action":"compute_metrics","args":{"metrics":["focus"]}}',
+        decide_with_model=lambda _prompt: (
+            '{"action":"compute_metrics","args":{"metrics":["focus"]}}'
+        ),
     )
     outcome = agent.run("算指标", {"structured_payload": {"frames": []}})
     assert outcome.stop_reason == "rejected"

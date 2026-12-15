@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """对真实运行中的系统（http://127.0.0.1:8000）做一次浏览器全流程走查。
 
 目的：找出「点了没反应」的具体位置。做法是在真实后端上按用户路径操作一遍，
@@ -7,16 +6,11 @@
 用法：python _walkthrough.py
 产物：walkthrough-report.txt、walkthrough-*.png（出问题时最有用）
 """
-import base64
-import io
 import json
 import os
 import random
-import shutil
 import string
 import subprocess
-import sys
-import time
 
 WEB = r'E:\biomedicine\基于大语言模型的课堂学习行为检测赋能平台-王子豪\evidenceclass-agent\apps\web'
 NODE = r'C:\Users\王子豪\.workbuddy\binaries\node\versions\22.22.2-2\node.exe'
@@ -67,12 +61,17 @@ else:
     if not os.path.exists(PNG_PATH):
         make_png(PNG_PATH)
 if not os.path.exists(PNG_PATH):
-    raise SystemExit('素材不存在：%s' % PNG_PATH)
+    raise SystemExit(f'素材不存在：{PNG_PATH}')
 with open(PNG_PATH, 'rb') as _fh:
     _head = _fh.read(8)
-print('上传素材: %s (%.2f KB, 模式=%s, 合法PNG=%s)'
-      % (os.path.basename(PNG_PATH), os.path.getsize(PNG_PATH) / 1024, MEDIA_MODE,
-         _head == b'\x89PNG\r\n\x1a\n'))
+print(
+    '上传素材: {} ({:.2f} KB, 模式={}, 合法PNG={})'.format(
+        os.path.basename(PNG_PATH),
+        os.path.getsize(PNG_PATH) / 1024,
+        MEDIA_MODE,
+        _head == b'\x89PNG\r\n\x1a\n',
+    )
+)
 
 env = dict(os.environ)
 for key in ('HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY',
@@ -86,7 +85,7 @@ env['EC_BASE'] = TARGET
 
 def rand_email() -> str:
     suffix = ''.join(random.choices(string.ascii_lowercase + string.digits, k=6))
-    return 'walk_%s@example.com' % suffix
+    return f'walk_{suffix}@example.com'
 
 
 JS = r"""
@@ -470,7 +469,8 @@ os.makedirs(OUT_DIR, exist_ok=True)
 os.makedirs(SHOTS, exist_ok=True)
 
 JS_PATH = os.path.join(WEB, '_walkthrough.cjs')
-io.open(JS_PATH, 'w', encoding='utf-8').write(JS)
+with open(JS_PATH, 'w', encoding='utf-8') as _fh:
+    _fh.write(JS)
 
 env['EC_REPORT'] = OUT + '.json'
 proc = subprocess.run(
@@ -484,20 +484,22 @@ if proc.stderr:
     print(proc.stderr[:2000])
 
 if os.path.exists(env['EC_REPORT']):
-    data = json.loads(io.open(env['EC_REPORT'], encoding='utf-8').read())
-    lines = ['走查目标: %s' % data['base'], '测试账号: %s' % data['email'],
-             '任务 ID : %s' % data['jobId'], '', '=== 步骤 ===']
+    with open(env['EC_REPORT'], encoding='utf-8') as _fh:
+        data = json.loads(_fh.read())
+    lines = ['走查目标: {}'.format(data['base']), '测试账号: {}'.format(data['email']),
+             '任务 ID : {}'.format(data['jobId']), '', '=== 步骤 ===']
     for item in data['steps']:
-        lines.append('%s %s%s' % ('OK  ' if item['ok'] else 'FAIL', item['name'],
+        lines.append('{} {}{}'.format('OK  ' if item['ok'] else 'FAIL', item['name'],
                                   ('  | ' + item['detail']) if item['detail'] else ''))
     lines.append('')
-    lines.append('=== 控制台错误 (%d) ===' % len(data['consoleErrors']))
+    lines.append(f"=== 控制台错误 ({len(data['consoleErrors'])}) ===")
     lines += ['  ' + x for x in data['consoleErrors'][:25]]
     lines.append('')
-    lines.append('=== 页面异常 (%d) ===' % len(data['pageErrors']))
+    lines.append(f"=== 页面异常 ({len(data['pageErrors'])}) ===")
     lines += ['  ' + x for x in data['pageErrors'][:25]]
     lines.append('')
-    lines.append('=== 4xx/5xx (%d) ===' % len(data['badResponses']))
+    lines.append(f"=== 4xx/5xx ({len(data['badResponses'])}) ===")
     lines += ['  ' + x for x in data['badResponses'][:40]]
-    io.open(OUT, 'w', encoding='utf-8').write('\n'.join(lines))
-    print('\n报告已写入: %s' % OUT)
+    with open(OUT, 'w', encoding='utf-8') as _fh:
+        _fh.write('\n'.join(lines))
+    print(f'\n报告已写入: {OUT}')

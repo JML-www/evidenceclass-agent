@@ -18,6 +18,7 @@ from sqlalchemy.exc import IntegrityError, OperationalError
 
 from packages.media_pipeline.errors import CorruptMediaError, UnsupportedMediaError
 from packages.observability.reliability import (
+    _FAILURE_SPECS,
     ACTION_CONTACT_SUPPORT,
     ACTION_FIX_INPUT,
     ACTION_FIX_MEDIA,
@@ -27,7 +28,6 @@ from packages.observability.reliability import (
     CATEGORY_DATABASE,
     CATEGORY_MEDIA,
     CATEGORY_SCHEMA,
-    _FAILURE_SPECS,
     classify_infrastructure_error,
     spec_verdict,
 )

@@ -293,9 +293,9 @@ def test_terminal_event_types_match_the_client_contract():
     endless repeat of ``GET /jobs/{id}/events``.
     """
 
-    assert TERMINAL_EVENT_TYPES == {
+    assert {
         "job.succeeded",
         "job.failed",
         "job.cancelled",
         "job.needs_review",
-    }
+    } == TERMINAL_EVENT_TYPES
