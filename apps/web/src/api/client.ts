@@ -82,11 +82,37 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
       : await send()
   if (!response.ok) {
     if (response.status === 401) throw new Error('登录状态已失效，请重新登录')
-    throw new Error(`请求失败（${response.status}）`)
+    throw new Error(await failureMessage(response))
   }
   // 204 没有响应体，直接 response.json() 会抛错；删除类接口返回的就是 204。
   if (response.status === 204) return {} as T
   return response.json() as Promise<T>
+}
+
+/**
+ * 从失败响应里取出**人能读的那句话**。
+ *
+ * 原先这里只抛「请求失败（409）」。后端其实写好了原因（例如「该端点正被选为
+ * 当前模型，请先改选别的模型」），但前端把它丢了——用户看到状态码只能猜，
+ * 而这恰恰是「配置类操作」最容易卡住的地方。
+ */
+async function failureMessage(response: Response): Promise<string> {
+  try {
+    const body = (await response.json()) as Record<string, unknown>
+    const message = body.message ?? body.detail
+    if (typeof message === 'string' && message.trim()) return message
+    if (Array.isArray(message)) {
+      // FastAPI 的校验错误：{detail: [{loc: [...], msg: "..."}]}。
+      // 把 JSON 原样甩给用户等于没解释。
+      const first = message[0] as Record<string, unknown> | undefined
+      const loc = Array.isArray(first?.loc) ? first.loc.slice(1).join('.') : ''
+      const text = String(first?.msg ?? '').trim()
+      if (text) return loc ? `${loc}：${text}` : text
+    }
+  } catch {
+    // 响应体不是 JSON（网关返回的 HTML 错误页等），退回状态码。
+  }
+  return `请求失败（${response.status}）`
 }
 
 /** 把接口返回的失败字段整理成结构化对象；老记录只有 error_code 时按码反查。 */
@@ -108,13 +134,21 @@ function toFailure(raw: Record<string, unknown>): JobFailure | undefined {
 export async function listJobs(): Promise<Job[]> {
   if (USE_MOCK) return new Promise(resolve => setTimeout(() => resolve(mockJobs), 240))
   const jobs = await request<JobResponse[]>('/jobs')
-  return jobs.map(job => ({ id: String(job.job_id), title: String((job as JobResponse & { title?: unknown }).title ?? `分析任务 · ${String(job.job_id).slice(0, 8)}`), mode: String(job.mode ?? 'video').toUpperCase() as Job['mode'], status: String(job.status ?? 'QUEUED').toUpperCase() as Job['status'], progress: Number(job.progress ?? 0), createdAt: formatDate(job.created_at), error: job.error_code ? String(job.error_code) : undefined, failure: toFailure(job as unknown as Record<string, unknown>), evidenceCount: 0 }))
-}
-
-function formatDate(value: unknown): string {
-  if (!value) return '未知时间'
-  const date = new Date(String(value))
-  return Number.isNaN(date.valueOf()) ? String(value) : date.toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })
+  return jobs.map(job => ({
+    id: String(job.job_id),
+    title: String((job as JobResponse & { title?: unknown }).title ?? `分析任务 · ${String(job.job_id).slice(0, 8)}`),
+    mode: String(job.mode ?? 'video').toUpperCase() as Job['mode'],
+    status: String(job.status ?? 'QUEUED').toUpperCase() as Job['status'],
+    progress: Number(job.progress ?? 0),
+    // 保留后端原始时间戳。这里曾经先格式化成「11/13 11:50」，而侧栏又拿它去
+    // `Date.parse` 算相对时间——「11/13 11:50」会被 V8 当成 2001 年，于是侧栏
+    // 所有任务都显示成 2001/11/13。格式化必须发生在渲染处，不能进数据层。
+    createdAt: String(job.created_at ?? ''),
+    error: job.error_code ? String(job.error_code) : undefined,
+    failure: toFailure(job as unknown as Record<string, unknown>),
+    attempt: Number((job as unknown as Record<string, unknown>).attempt ?? 1),
+    evidenceCount: Number((job as unknown as Record<string, unknown>).evidence_count ?? 0),
+  }))
 }
 
 export async function getRun(jobId: string): Promise<{ job: Job; steps: AgentStep[] }> {
@@ -123,8 +157,37 @@ export async function getRun(jobId: string): Promise<{ job: Job; steps: AgentSte
   const runs = await request<Array<Record<string, unknown>>>(`/jobs/${jobId}/agent-runs`)
   const runId = runs.at(-1)?.run_id
   const rawSteps = runId ? await request<Array<Record<string, unknown>>>(`/agent-runs/${runId}/steps`) : []
-  const job: Job = { id: String(rawJob.job_id), title: String(rawJob.title ?? `分析任务 · ${jobId.slice(0, 8)}`), mode: String(rawJob.mode ?? 'video').toUpperCase() as Job['mode'], status: String(rawJob.status ?? 'QUEUED').toUpperCase() as Job['status'], progress: Number(rawJob.progress ?? 0), createdAt: formatDate(rawJob.created_at), error: rawJob.error_code ? String(rawJob.error_code) : undefined, failure: toFailure(rawJob), attempt: Number(rawJob.attempt ?? 1), evidenceCount: 0 }
-  const steps: AgentStep[] = rawSteps.map((step, index) => ({ id: String(step.step_id ?? index), name: String(step.node ?? `step_${index + 1}`), label: String(step.node ?? `执行节点 ${index + 1}`), status: normalizeStepStatus(step.status), summary: `结构化执行记录 · ${String(step.output_hash ?? '等待结果')}`, duration: undefined, retryCount: 0 }))
+  const job: Job = {
+    id: String(rawJob.job_id),
+    title: String(rawJob.title ?? `分析任务 · ${jobId.slice(0, 8)}`),
+    mode: String(rawJob.mode ?? 'video').toUpperCase() as Job['mode'],
+    status: String(rawJob.status ?? 'QUEUED').toUpperCase() as Job['status'],
+    progress: Number(rawJob.progress ?? 0),
+    createdAt: String(rawJob.created_at ?? ''),
+    error: rawJob.error_code ? String(rawJob.error_code) : undefined,
+    failure: toFailure(rawJob),
+    attempt: Number(rawJob.attempt ?? 1),
+    evidenceCount: 0,
+  }
+  const steps: AgentStep[] = rawSteps.map((step, index) => {
+    const node = String(step.node ?? `step_${index + 1}`)
+    return {
+      id: String(step.step_id ?? index),
+      name: node,
+      // 中文标签由后端随步骤一起下发（与 worker 的事件文案同源）。
+      // 从前这里把节点名同时写进 label 与 name，界面上就是
+      // 「inspect_assets inspect_assets」——两遍英文，一遍中文都没有。
+      label: String(step.label ?? node),
+      role: (step.role ? String(step.role) : undefined) as AgentStep['role'],
+      roleLabel: step.role_label ? String(step.role_label) : undefined,
+      status: normalizeStepStatus(step.status),
+      summary: '',
+      outputHash: step.output_hash ? String(step.output_hash) : undefined,
+      createdAt: step.created_at ? String(step.created_at) : undefined,
+      duration: undefined,
+      retryCount: 0,
+    }
+  })
   return { job, steps }
 }
 
@@ -238,6 +301,79 @@ export async function fetchJobFrame(
   return URL.createObjectURL(blob)
 }
 
+/** 一次任务里真实发生过的模型调用（按 Provider + 模型 + 能力分组）。 */
+export type JobModelCallEntry = {
+  provider: string
+  model: string
+  capability: string
+  calls: number
+  failed: number
+  avgLatencyMs: number | null
+  maxLatencyMs: number | null
+  inputTokens: number
+  outputTokens: number
+  cost: number | null
+  costKnownCalls: number
+}
+
+export type JobModelCalls = {
+  jobId: string
+  entries: JobModelCallEntry[]
+  totalCalls: number
+  failedCalls: number
+  cost: number | null
+  costKnownCalls: number
+  /** false 表示「没有留下记录」，与「调用了 0 次」是两件事。 */
+  recorded: boolean
+}
+
+/**
+ * 取本次任务的模型调用台账。
+ *
+ * 这是判断「换了基底模型有没有真的生效」的唯一凭据：设置页里的选择只说明
+ * 配置，这里记录的是实际调用过的 Provider 与模型名。
+ */
+export async function getJobModelCalls(jobId: string): Promise<JobModelCalls> {
+  if (USE_MOCK) {
+    return {
+      jobId,
+      entries: [],
+      totalCalls: 0,
+      failedCalls: 0,
+      cost: null,
+      costKnownCalls: 0,
+      recorded: false,
+    }
+  }
+  const raw = await request<Record<string, unknown>>(`/jobs/${jobId}/model-calls`)
+  const entries = Array.isArray(raw.entries)
+    ? (raw.entries as Array<Record<string, unknown>>).map(item => ({
+        provider: String(item.provider ?? 'unknown'),
+        model: String(item.model ?? 'unknown'),
+        capability: String(item.capability ?? 'text'),
+        calls: Number(item.calls ?? 0),
+        failed: Number(item.failed ?? 0),
+        avgLatencyMs:
+          typeof item.avg_latency_ms === 'number' ? item.avg_latency_ms : null,
+        maxLatencyMs:
+          typeof item.max_latency_ms === 'number' ? item.max_latency_ms : null,
+        inputTokens: Number(item.input_tokens ?? 0),
+        outputTokens: Number(item.output_tokens ?? 0),
+        cost: typeof item.cost === 'number' ? item.cost : null,
+        costKnownCalls: Number(item.cost_known_calls ?? 0),
+      }))
+    : []
+  return {
+    jobId: String(raw.job_id ?? jobId),
+    entries,
+    totalCalls: Number(raw.total_calls ?? 0),
+    failedCalls: Number(raw.failed_calls ?? 0),
+    cost: typeof raw.cost === 'number' ? raw.cost : null,
+    costKnownCalls: Number(raw.cost_known_calls ?? 0),
+    recorded: Boolean(raw.recorded),
+  }
+}
+
 export async function listAssets(jobId: string): Promise<Array<Record<string, unknown>>> {
   if (USE_MOCK) return []
   return request<Array<Record<string, unknown>>>(`/jobs/${jobId}/assets`)
@@ -311,6 +447,72 @@ export async function listArtifacts(jobId: string): Promise<Array<Record<string,
   return request<Array<Record<string, unknown>>>(`/jobs/${jobId}/artifacts`)
 }
 
+/** 产物清单里界面需要的最小字段集合。 */
+export interface JobArtifact {
+  artifact_id: string
+  kind: string
+  mime: string
+  version: string
+  size_bytes: number
+  sha256: string
+  download_url: string
+}
+
+/**
+ * 列出任务的产物。
+ *
+ * 后端返回的字段名带下划线且可能缺项，这里统一成结构化类型：
+ * 界面若直接读 `Record<string, unknown>`，少一个字段就是运行时 undefined，
+ * 而 TypeScript 不会报错——产物按钮会静默失效。
+ */
+export async function listJobArtifacts(jobId: string): Promise<JobArtifact[]> {
+  const raw = await listArtifacts(jobId)
+  return raw
+    .map(item => ({
+      artifact_id: String(item.artifact_id ?? ''),
+      kind: String(item.kind ?? ''),
+      mime: String(item.mime ?? 'application/octet-stream'),
+      version: String(item.version ?? ''),
+      size_bytes: Number(item.size_bytes ?? 0),
+      sha256: String(item.sha256 ?? ''),
+      download_url: String(item.download_url ?? ''),
+    }))
+    .filter(item => item.artifact_id !== '' && item.download_url !== '')
+}
+
+/** 读一个 JSON 产物（analysis_result 走这里）。 */
+export async function readArtifactJson<T = unknown>(url: string): Promise<T> {
+  const blob = await fetchArtifactBlob(url)
+  return JSON.parse(await blob.text()) as T
+}
+
+/**
+ * 下载产物到本地。
+ *
+ * 必须走 blob：同源产物端点需要 Authorization 头，而 `<a href>` 的浏览器跳转
+ * 带不上，用户看到的就是「点了没反应」。object URL 释放要延后——立即 revoke
+ * 在部分浏览器会让下载拿到空文件。
+ */
+export async function downloadArtifact(url: string, filename: string): Promise<void> {
+  const objectUrl = URL.createObjectURL(await fetchArtifactBlob(url))
+  const anchor = document.createElement('a')
+  anchor.href = objectUrl
+  anchor.download = filename
+  anchor.rel = 'noopener'
+  document.body.appendChild(anchor)
+  anchor.click()
+  anchor.remove()
+  setTimeout(() => URL.revokeObjectURL(objectUrl), 10_000)
+}
+
+/** 在新标签页预览产物（仪表盘 HTML、Markdown 报告）。 */
+export async function openArtifactInTab(url: string): Promise<void> {
+  const blob = await fetchArtifactBlob(url)
+  const objectUrl = URL.createObjectURL(blob)
+  window.open(objectUrl, '_blank', 'noopener')
+  setTimeout(() => URL.revokeObjectURL(objectUrl), 60_000)
+}
+
 export async function startJob(jobId: string): Promise<Record<string, unknown>> {
   if (USE_MOCK) {
     const job = mockJobs.find(item => item.id === jobId)
@@ -338,7 +540,7 @@ export async function cancelJob(jobId: string): Promise<Job | null> {
     return null
   }
   const raw = await request<Record<string, unknown>>(`/jobs/${jobId}/cancel`, { method: 'POST' })
-  return { id: String(raw.job_id), title: `分析任务 · ${String(raw.job_id).slice(0, 8)}`, mode: String(raw.mode ?? 'video').toUpperCase() as Job['mode'], status: String(raw.status ?? 'CANCELLED').toUpperCase() as Job['status'], progress: Number(raw.progress ?? 0), createdAt: formatDate(raw.created_at), error: raw.error_code ? String(raw.error_code) : undefined, evidenceCount: 0 }
+  return { id: String(raw.job_id), title: String(raw.title ?? `分析任务 · ${String(raw.job_id).slice(0, 8)}`), mode: String(raw.mode ?? 'video').toUpperCase() as Job['mode'], status: String(raw.status ?? 'CANCELLED').toUpperCase() as Job['status'], progress: Number(raw.progress ?? 0), createdAt: String(raw.created_at ?? ''), error: raw.error_code ? String(raw.error_code) : undefined, evidenceCount: Number(raw.evidence_count ?? 0) }
 }
 
 export async function rerunJob(jobId: string): Promise<Record<string, unknown>> {
@@ -408,8 +610,81 @@ export async function getMe(): Promise<MeResponse> {
   return request<MeResponse>('/me')
 }
 
-/** 当前账号的工作空间列表；侧栏切换器据此渲染。 */
-export async function listWorkspaces(): Promise<WorkspaceSummary[]> {
+export type SystemInfo = {
+  database: string
+  database_label: string
+  object_store: string
+  object_store_label: string
+  object_store_durable: boolean
+  worker_mode: string
+  worker_label: string
+  worker_isolated: boolean
+}
+
+/**
+ * 运行环境自述。
+ *
+ * 设置页不再自己猜「后端服务与 PostgreSQL」——本地零依赖模式跑的是 SQLite +
+ * 文件目录，写死的结论只会让用户按错误的前提排查问题。
+ */
+export async function getSystemInfo(): Promise<SystemInfo | null> {
+  if (USE_MOCK) return null
+  try {
+    return await request<SystemInfo>('/system/info')
+  } catch {
+    return null
+  }
+}
+
+export type EvaluationDataset = {
+  name: string
+  path: string
+  declared_records: number
+  actual_records: number
+  /** 清单声明的条数与文件实际行数是否一致。不一致说明清单过期或文件被改过。 */
+  verified: boolean
+  sha256_prefix: string
+}
+
+export type EvaluationSummary = {
+  available: boolean
+  reason?: string
+  manifest?: {
+    version: string | null
+    created_at: string | null
+    updated_at: string | null
+    synthetic: boolean
+    authorization_status: string | null
+    private_assets: boolean
+    splits: Record<string, number>
+  }
+  datasets: EvaluationDataset[]
+  all_verified?: boolean
+  runs_total: number
+  runs: Array<{
+    dataset_version: string
+    system_version: string
+    metrics: Record<string, unknown>
+    created_at: string | null
+  }>
+}
+
+/**
+ * 评测数据集与运行记录。
+ *
+ * 评测页曾经把「52 / 40 / 50 条样本」写死在组件里，而清单文件写的是 142 / 40 / 50。
+ * 现在数字一律来自这份接口：清单声明多少、文件实际多少、两者是否一致，一起显示。
+ */
+export async function getEvaluationSummary(): Promise<EvaluationSummary | null> {
+  if (USE_MOCK) return null
+  try {
+    return await request<EvaluationSummary>('/evaluation/summary')
+  } catch {
+    return null
+  }
+}
+
+/** 当前账号的工作空间列表；侧栏切换器据此渲染。 */export async function listWorkspaces(): Promise<WorkspaceSummary[]> {
   if (USE_MOCK) {
     return [{ workspace_id: 'workspace_mock', name: '演示工作区', role: 'OWNER', is_current: true }]
   }
@@ -600,6 +875,26 @@ export type ModelOption = {
   superseded_by?: string | null
   billing_hint?: string
   requires_api_key?: boolean
+  /** 非空表示这条来自工作区自己填的端点。 */
+  endpoint_id?: string | null
+}
+
+/** 一条自建端点。**不含密钥**：后端只回「填过没有」。 */
+export type ModelEndpoint = {
+  id: string
+  label: string
+  base_url: string
+  text_model: string | null
+  vision_model: string | null
+  has_api_key: boolean
+}
+
+export type ModelEndpointInput = {
+  label: string
+  base_url: string
+  api_key: string
+  text_model: string | null
+  vision_model: string | null
 }
 
 export type ModelCatalog = {
@@ -617,6 +912,8 @@ export type ModelCatalog = {
   local_qwen_configured: boolean
   funasr_base_url: string
   egress_policy: string
+  /** 该工作区已保存的自建端点。 */
+  endpoints?: ModelEndpoint[]
 }
 
 export type ModelCheckResult = {
@@ -742,6 +1039,57 @@ export async function checkModel(
     method: 'POST',
     body: JSON.stringify({ model, capability }),
   })
+}
+
+/**
+ * 保存一条自建端点（OpenAI 兼容）。
+ *
+ * 保存后需要重新拉一次目录：新端点会以 `custom:<id>:<capability>` 的形式
+ * 出现在模型下拉里，而目录是服务端派生的，前端不自己拼。
+ */
+export async function createModelEndpoint(
+  input: ModelEndpointInput,
+): Promise<ModelEndpoint> {
+  if (USE_MOCK) {
+    return {
+      id: `mock-${Date.now()}`,
+      label: input.label,
+      base_url: input.base_url,
+      text_model: input.text_model,
+      vision_model: input.vision_model,
+      has_api_key: Boolean(input.api_key),
+    }
+  }
+  return request<ModelEndpoint>('/model-endpoints', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  })
+}
+
+export async function updateModelEndpoint(
+  endpointId: string,
+  input: ModelEndpointInput,
+): Promise<ModelEndpoint> {
+  if (USE_MOCK) {
+    return {
+      id: endpointId,
+      label: input.label,
+      base_url: input.base_url,
+      text_model: input.text_model,
+      vision_model: input.vision_model,
+      has_api_key: Boolean(input.api_key),
+    }
+  }
+  return request<ModelEndpoint>(`/model-endpoints/${endpointId}`, {
+    method: 'PUT',
+    body: JSON.stringify(input),
+  })
+}
+
+/** 删除端点。正被选为当前模型时后端会拒绝（409），界面要把原因原样说出来。 */
+export async function deleteModelEndpoint(endpointId: string): Promise<void> {
+  if (USE_MOCK) return
+  await request<void>(`/model-endpoints/${endpointId}`, { method: 'DELETE' })
 }
 
 /**
@@ -909,9 +1257,25 @@ export async function decideReview(reviewId: string, decision: 'APPROVED' | 'REJ
 
 export async function createJob(title: string, mode: Job['mode']): Promise<Job> {
   if (!USE_MOCK) {
-    const payload: CreateJobRequest = { mode: mode.toLowerCase() as CreateJobRequest['mode'], goal: title || 'analyze classroom evidence', metadata: { title } }
+    // 标题留空就交给后端推导（文件名 → 目标 → 模式 + 时间）。前端不再塞
+    // 「未命名课堂分析」这种占位串——一旦落库，侧栏就会出现一排同名任务。
+    const trimmed = title.trim()
+    const payload: CreateJobRequest = {
+      mode: mode.toLowerCase() as CreateJobRequest['mode'],
+      goal: trimmed || '分析课堂素材中的可见行为',
+      metadata: trimmed ? { title: trimmed } : {},
+    }
     const raw = await request<JobResponse>('/jobs', { method: 'POST', headers: { 'Idempotency-Key': crypto.randomUUID() }, body: JSON.stringify(payload) })
-    return { id: String(raw.job_id), title: title || '未命名课堂分析', mode, status: String(raw.status ?? 'QUEUED').toUpperCase() as Job['status'], progress: Number(raw.progress ?? 0), createdAt: formatDate(raw.created_at), evidenceCount: 0 }
+    return {
+      id: String(raw.job_id),
+      // 用后端回的标题：它已经做过占位串过滤与兜底。
+      title: String((raw as unknown as Record<string, unknown>).title ?? '') || '分析任务',
+      mode,
+      status: String(raw.status ?? 'QUEUED').toUpperCase() as Job['status'],
+      progress: Number(raw.progress ?? 0),
+      createdAt: String(raw.created_at ?? ''),
+      evidenceCount: Number((raw as unknown as Record<string, unknown>).evidence_count ?? 0),
+    }
   }
   const job: Job = { id: `job_${Math.random().toString(16).slice(2, 8)}`, title, mode, status: 'QUEUED', progress: 0, createdAt: '刚刚', evidenceCount: 0 }
   mockJobs.unshift(job)

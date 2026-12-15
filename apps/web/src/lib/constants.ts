@@ -8,6 +8,9 @@ import {
 import type { AnalysisMode, JobStatus } from '../types'
 
 export const statusText: Record<JobStatus, string> = {
+  // 后端建完任务先落 CREATED，前端缺这一项时徽标会直接把英文枚举印出来。
+  CREATED: '待上传',
+  UPLOADING: '上传中',
   QUEUED: '排队中',
   RUNNING: '运行中',
   NEEDS_REVIEW: '待复核',
@@ -26,6 +29,8 @@ export const modeText: Record<AnalysisMode, string> = {
 export type StatusTone = 'running' | 'review' | 'done' | 'failed' | 'idle'
 
 export const statusTone: Record<JobStatus, StatusTone> = {
+  CREATED: 'idle',
+  UPLOADING: 'running',
   QUEUED: 'idle',
   RUNNING: 'running',
   NEEDS_REVIEW: 'review',
@@ -36,7 +41,10 @@ export const statusTone: Record<JobStatus, StatusTone> = {
 
 /** 进行中的状态需要轮询与实时订阅。允许 undefined，便于调用方直接传可选状态。 */
 export const isLiveStatus = (status?: JobStatus) =>
-  status === 'QUEUED' || status === 'RUNNING'
+  status === 'CREATED' ||
+  status === 'UPLOADING' ||
+  status === 'QUEUED' ||
+  status === 'RUNNING'
 
 /**
  * 轮询间隔（毫秒）。
@@ -100,23 +108,46 @@ export function workspacePath(jobId: string, tab: string = DEFAULT_TAB): string 
   return `/t/${id}/${tab}?job_id=${id}`
 }
 
+/**
+ * 绝对时间：「11/13 11:50」，跨年时补上年份。
+ *
+ * 时间格式化只允许发生在渲染处。之前数据层先把时间格式化成字符串，侧栏再拿它
+ * 去 `Date.parse` 算相对时间，V8 会把「11/13 11:50」解析成 **2001 年**，
+ * 于是侧栏每一条任务都显示 2001/11/13。
+ */
+export function formatDateTime(input?: string): string {
+  if (!input) return '—'
+  const t = Date.parse(input)
+  if (Number.isNaN(t)) return input
+  const date = new Date(t)
+  const pad = (n: number) => String(n).padStart(2, '0')
+  const sameYear = date.getFullYear() === new Date().getFullYear()
+  const md = `${pad(date.getMonth() + 1)}/${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
+  return sameYear ? md : `${date.getFullYear()}/${md}`
+}
+
 /** 列表里显示相对时间，比绝对时间戳更好扫读。 */
 export function relativeTime(input?: string): string {
   if (!input) return ''
   const t = Date.parse(input)
-  // 后端返回的是本地化字符串，不一定能被 Date.parse 解析；
   // 解析不了就原样显示，绝不留下一个空的"成功 ·"。
   if (Number.isNaN(t)) return input
   const diff = Date.now() - t
-  if (diff < 0) return input
+  if (diff < 0) return formatDateTime(input)
   const minutes = Math.floor(diff / 60_000)
   if (minutes < 1) return '刚刚'
   if (minutes < 60) return `${minutes} 分钟前`
   const hours = Math.floor(minutes / 60)
   if (hours < 24) return `${hours} 小时前`
   const days = Math.floor(hours / 24)
-  if (days < 30) return `${days} 天前`
-  return new Date(t).toLocaleDateString('zh-CN')
+  if (days < 7) return `${days} 天前`
+  return formatDateTime(input)
+}
+
+/** 长哈希只显示前 8 位：界面上没人会去读 64 个十六进制字符。 */
+export function shortHash(value?: string): string {
+  if (!value) return ''
+  return value.length > 8 ? `${value.slice(0, 8)}…` : value
 }
 
 /** UUID 太长，列表里只显示前 8 位。 */

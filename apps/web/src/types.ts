@@ -1,4 +1,12 @@
-export type JobStatus = 'QUEUED' | 'RUNNING' | 'NEEDS_REVIEW' | 'SUCCEEDED' | 'FAILED' | 'CANCELLED'
+export type JobStatus =
+  | 'CREATED'
+  | 'UPLOADING'
+  | 'QUEUED'
+  | 'RUNNING'
+  | 'NEEDS_REVIEW'
+  | 'SUCCEEDED'
+  | 'FAILED'
+  | 'CANCELLED'
 export type AnalysisMode = 'IMAGE' | 'VIDEO' | 'STRUCTURED'
 
 /**
@@ -40,14 +48,23 @@ export type Job = {
   evidenceCount: number
 }
 
+export type AgentRole = 'observer' | 'calculator' | 'narrator' | 'gate'
+
 export type AgentStep = {
   id: string
   name: string
   label: string
+  /** 这一步属于哪个智能体；用来把节点还原成协作链。 */
+  role?: AgentRole
+  roleLabel?: string
   status: 'completed' | 'running' | 'failed' | 'pending'
   duration?: string
   summary: string
   retryCount: number
+  /** 该步骤产物的哈希；用于核对两次运行是否一致，界面上折叠展示。 */
+  outputHash?: string
+  /** 步骤完成时间（ISO）；列表里显示相对时间。 */
+  createdAt?: string
 }
 
 export type Evidence = {

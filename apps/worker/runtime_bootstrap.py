@@ -22,6 +22,7 @@ import logging
 import os
 import threading
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from time import perf_counter
 from typing import Any
@@ -32,6 +33,8 @@ from packages.model_gateway import (
     GLM_PROVIDER,
     LOCAL_QWEN_PROVIDER,
     OFFLINE_PROVIDER,
+    OPENAI_COMPATIBLE_LOOPBACK_PROVIDER,
+    OPENAI_COMPATIBLE_PROVIDER,
     TEXT,
     VISION,
     ChatMessage,
@@ -43,6 +46,7 @@ from packages.model_gateway import (
     InvocationContext,
     LocalQwen35Adapter,
     ModelSpec,
+    OpenAICompatibleAdapter,
     RapidOcrAdapter,
     StructuredVisionRequest,
     api_key_from_env,
@@ -54,8 +58,14 @@ from packages.model_gateway import (
 from packages.model_gateway.errors import CapabilityUnavailableError
 from packages.model_gateway.interfaces import ChatModel, VisionModel
 from packages.model_gateway.raw_responses import DirectoryRawResponseSink
-from packages.object_storage import InMemoryObjectStore, MinioObjectStore, ObjectStorageService
+from packages.object_storage import (
+    FileObjectStore,
+    InMemoryObjectStore,
+    MinioObjectStore,
+    ObjectStorageService,
+)
 from packages.persistence import create_db_engine, make_session_factory
+from packages.persistence.model_endpoints import endpoint_for_spec, endpoint_specs
 from packages.persistence.policies import resolve_models
 
 from .runtime import RuntimeWorker
@@ -79,8 +89,84 @@ def _raw_sink() -> DirectoryRawResponseSink:
     )
 
 
-def _build_adapter(spec: ModelSpec, capability: str) -> Any:
+@dataclass(frozen=True)
+class _EndpointConn:
+    """自建端点的连接信息。
+
+    刻意不放进 ``ModelSpec``：那个对象会被 ``public_view`` 直接序列化成
+    接口返回值发给浏览器，把 base_url 与 api_key 塞进去等于把密钥上屏。
+    这里只在本模块内部按 ``spec.endpoint_id`` 查出来用一次。
+    """
+
+    base_url: str
+    api_key: str
+    model: str
+
+
+def _custom_connection(
+    sessions: Any,
+    workspace_id: UUID | str | None,
+    spec: ModelSpec,
+) -> _EndpointConn | None:
+    """按目录条目取回自建端点的连接信息。内置模型返回 ``None``。"""
+
+    if not spec.endpoint_id:
+        return None
+    if sessions is None or workspace_id is None:
+        raise CapabilityUnavailableError(
+            f"选择了自建端点模型 {spec.label}，但当前调用没有工作区上下文，"
+            "无法读取该端点的地址与密钥。"
+        )
+    with sessions() as session:
+        row = endpoint_for_spec(session, UUID(str(workspace_id)), spec.endpoint_id)
+        if row is None:
+            raise CapabilityUnavailableError(
+                f"自建端点（{spec.label}）已被删除或不属于当前工作区。"
+                "请在设置里重新选择模型。"
+            )
+        # 在这里拷成不可变值：ORM 对象随 session 关闭而失效，
+        # 装配发生在另一个时刻，拿到半死的对象只会在调用时炸。
+        return _EndpointConn(
+            base_url=row.base_url,
+            api_key=row.api_key or "",
+            model=(row.vision_model if spec.capability == VISION else row.text_model) or "",
+        )
+
+
+def _build_adapter(
+    spec: ModelSpec,
+    capability: str,
+    *,
+    connection: _EndpointConn | None = None,
+) -> Any:
     """按目录条目构造适配器。未配置好时抛 ``CapabilityUnavailableError``。"""
+
+    if spec.provider in {OPENAI_COMPATIBLE_PROVIDER, OPENAI_COMPATIBLE_LOOPBACK_PROVIDER}:
+        # 自建端点（OpenAI 兼容协议）。地址与密钥来自 ``model_endpoints``，
+        # 只能是运行时查出来的，不能写在目录里。
+        if connection is None or not connection.base_url:
+            raise CapabilityUnavailableError(
+                f"选择了自建端点模型 {spec.label}，但读不到端点地址。"
+                "请在设置 → 模型与端点里重新保存该端点。"
+            )
+        if not connection.model:
+            raise CapabilityUnavailableError(
+                f"自建端点没有为「{spec.capability}」配置模型名。"
+                "请在设置里补上该能力对应的模型名（例如 qwen2.5-vl-7b）。"
+            )
+        return OpenAICompatibleAdapter(
+            # OpenAI SDK 不接受空 Key；本机 Ollama / vLLM 通常不校验 Key，
+            # 这里给一个显式占位串而不是空值——它是 SDK 的必填参数，
+            # 不代表任何凭据，也不会被记录成密钥。
+            api_key=connection.api_key or "not-required",
+            base_url=connection.base_url,
+            model=connection.model,
+            raw_response_sink=_raw_sink(),
+            provider=spec.provider,
+            # 自建端点的单价由部署方决定，平台不掌握 → None（未知）。
+            # 写成 0 会让成本报表显示「这些调用免费」，那是替用户编了一个结论。
+            pricing=None,
+        )
 
     if spec.provider == GLM_PROVIDER:
         api_key = api_key_from_env()
@@ -106,35 +192,89 @@ def _build_adapter(spec: ModelSpec, capability: str) -> Any:
     if spec.provider == LOCAL_QWEN_PROVIDER:
         configured = os.getenv("LOCAL_QWEN_MODEL_PATH", "").strip()
         if configured.lower() in _PLACEHOLDER_MODEL_PATHS:
-            logger.warning(
-                "选择了本地 %s，但 LOCAL_QWEN_MODEL_PATH 未配置，本次使用离线占位模型",
-                spec.id,
+            # 这里原本返回 ``FakeModelGateway()``，与文件头的设计承诺「选不到模型时失败要吵」
+            # 直接矛盾。后果是：占位模型不读 ``response_schema``，产出固定 fixture，
+            # 任务却照常走到 SUCCEEDED，报告里出现看起来正常的数字。对使用者，这等于把
+            # 「没配好」伪装成「分析完成」；对实验，这会让一条误配置把假数据写进论文。
+            # 明确要求离线占位的场景（CI、演示）请显式选择 OFFLINE_PROVIDER，
+            # 那是主动选择，而这里是被动兜底——两者不能合并。
+            raise CapabilityUnavailableError(
+                f"选择了本地模型 {spec.label}，但 LOCAL_QWEN_MODEL_PATH 未配置。"
+                "请在 .env.local 里填写权重路径；"
+                "若确实需要离线占位模型（输出固定 fixture，不读素材），"
+                "请在设置里显式选择「确定性占位」。"
             )
-            return FakeModelGateway()
         try:
-            return LocalQwen35Adapter(model_path=configured, raw_response_sink=_raw_sink())
+            started = perf_counter()
+            adapter = LocalQwen35Adapter(model_path=configured, raw_response_sink=_raw_sink())
         except Exception as exc:  # noqa: BLE001 - 权重/依赖缺失不应让整个服务起不来
             raise CapabilityUnavailableError(
                 f"本地模型加载失败（{type(exc).__name__}: {exc}）；"
                 "请在设置里改用云端模型，或检查 LOCAL_QWEN_MODEL_PATH。"
             ) from exc
+        # 权重加载是本机实测最贵的一步（1.77 GB，冷启动约 45 秒）。记下耗时，
+        # 让「慢」有据可查，而不是靠感觉猜是加载慢还是推理慢。
+        logger.info(
+            "本地模型已加载：%s（%.1f 秒，此后同一进程内复用）",
+            configured,
+            perf_counter() - started,
+        )
+        return adapter
 
     if spec.provider == OFFLINE_PROVIDER:
+        # 显式选择的占位模型是合法的离线档，但必须让下游知道这不是观测结果。
+        # ``provider == "fake"`` 会经由 ``_describe_answer_source`` 标成
+        # ``offline-fixture``，并写进 ``evidence_items.model_revision``（fixture.v0.1）。
+        logger.warning(
+            "已显式选择离线占位模型 %s：输出为固定 fixture，不反映素材内容，"
+            "不得作为任何观测结论或实验数据使用。",
+            spec.id,
+        )
         return FakeModelGateway()
 
     raise CapabilityUnavailableError(f"不支持的模型 Provider：{spec.provider}")
 
 
-def _cached_adapter(spec: ModelSpec, capability: str) -> Any:
-    key = (spec.provider, spec.id, capability)
+def _cached_adapter(
+    spec: ModelSpec,
+    capability: str,
+    *,
+    connection: _EndpointConn | None = None,
+) -> Any:
+    key = _adapter_cache_key(spec, capability, connection=connection)
     with _ADAPTERS_LOCK:
         existing = _ADAPTERS.get(key)
         if existing is not None:
             return existing
     # 构造放在锁外：加载本地权重或建连接池可能要几秒，持锁会阻塞其他工作区。
-    built = _build_adapter(spec, capability)
+    built = _build_adapter(spec, capability, connection=connection)
     with _ADAPTERS_LOCK:
         return _ADAPTERS.setdefault(key, built)
+
+
+def _adapter_cache_key(
+    spec: ModelSpec,
+    capability: str,
+    *,
+    connection: _EndpointConn | None = None,
+) -> tuple[str, str, str]:
+    """缓存键。
+
+    本地模型的权重路径必须进键：只按 ``provider/id`` 缓存的话，改了
+    ``LOCAL_QWEN_MODEL_PATH`` 之后仍会拿到上一次加载的权重——现象是「换了模型但
+    输出没变」，比慢得多的问题更难查。
+
+    自建端点同理：改 base_url 或模型名之后必须重建客户端，否则请求仍发往旧地址。
+    """
+
+    if spec.provider == LOCAL_QWEN_PROVIDER:
+        # 路径进键：换了权重必须重新加载，否则「换了模型但输出没变」。
+        weight_path = os.getenv("LOCAL_QWEN_MODEL_PATH", "").strip()
+        return (spec.provider, f"{spec.id}@{weight_path}", capability)
+    if spec.provider in {OPENAI_COMPATIBLE_PROVIDER, OPENAI_COMPATIBLE_LOOPBACK_PROVIDER}:
+        target = f"{connection.base_url if connection else ''}|{connection.model if connection else ''}"
+        return (spec.provider, f"{spec.id}@{target}", capability)
+    return (spec.provider, spec.id, capability)
 
 
 def clear_adapter_cache() -> None:
@@ -142,6 +282,50 @@ def clear_adapter_cache() -> None:
 
     with _ADAPTERS_LOCK:
         _ADAPTERS.clear()
+
+
+def warmup_models() -> dict[str, Any]:
+    """把默认文本/视觉模型的权重预先加载进内存。
+
+    本机实测（2026-11-13，Qwen3.5-0.8B / CPU）：冷加载 **45.7 秒**，同进程第二次
+    加载 6.9 秒，一次 48 token 的生成 3.8 秒。也就是说任务里最长的等待是加载，
+    不是推理。适配器本身已经按 ``(provider, model, capability)`` 缓存，因此
+    **同一个进程只付一次**；这里做的事是把这一次挪到服务启动时。
+
+    由 ``EVIDENCECLASS_WARM_MODELS=1`` 显式开启：默认不开，因为 CI 和纯结构化
+    任务根本不需要权重，替它们加载 1.77 GB 纯属浪费。失败不致命——记下原因即可，
+    真正的任务路径仍会按原来的方式报错。
+    """
+
+    report: dict[str, Any] = {}
+    for capability in (TEXT, VISION):
+        spec = default_for(capability)
+        started = perf_counter()
+        try:
+            _cached_adapter(spec, capability)
+        except Exception as exc:  # noqa: BLE001 - 预热失败不该阻止服务启动
+            report[capability] = {
+                "model": spec.id,
+                "ok": False,
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+            logger.warning("模型预热失败 %s（%s）：%s", capability, spec.id, exc)
+            continue
+        seconds = round(perf_counter() - started, 1)
+        report[capability] = {"model": spec.id, "ok": True, "seconds": seconds}
+        logger.info("模型预热完成 %s（%s）：%.1f 秒", capability, spec.id, seconds)
+    return report
+
+
+def _workspace_extra_specs(
+    sessions: Any, workspace_id: UUID | str | None
+) -> tuple[ModelSpec, ...]:
+    """该工作区自建端点展开出的目录条目。没有上下文时返回空。"""
+
+    if sessions is None or workspace_id is None:
+        return ()
+    with sessions() as session:
+        return endpoint_specs(session, UUID(str(workspace_id)))
 
 
 def resolve_workspace_models(
@@ -153,12 +337,17 @@ def resolve_workspace_models(
     """
 
     chat_id = vision_id = None
+    extra: tuple[ModelSpec, ...] = ()
     if sessions is not None and workspace_id is not None:
         with sessions() as session:
-            chat_id, vision_id = resolve_models(session, UUID(str(workspace_id)))
+            workspace_uuid = UUID(str(workspace_id))
+            chat_id, vision_id = resolve_models(session, workspace_uuid)
+            # 自建端点必须参与解析：否则选了它会被判成「目录里没有这个模型」，
+            # 而那正是它刚在设置页被选中的时刻。
+            extra = endpoint_specs(session, workspace_uuid)
     return (
-        require_selection(TEXT, chat_id or default_for(TEXT).id),
-        require_selection(VISION, vision_id or default_for(VISION).id),
+        require_selection(TEXT, chat_id or default_for(TEXT).id, extra=extra),
+        require_selection(VISION, vision_id or default_for(VISION).id, extra=extra),
     )
 
 
@@ -168,10 +357,14 @@ def build_chat_model(
     """报告问答使用的对话模型。"""
 
     if model_id:
-        spec = require_selection(TEXT, model_id)
+        spec = require_selection(
+            TEXT, model_id, extra=_workspace_extra_specs(sessions, workspace_id)
+        )
     else:
         spec = resolve_workspace_models(sessions, workspace_id)[0]
-    return _cached_adapter(spec, TEXT)
+    return _cached_adapter(
+        spec, TEXT, connection=_custom_connection(sessions, workspace_id, spec)
+    )
 
 
 def build_vision_model(
@@ -180,10 +373,14 @@ def build_vision_model(
     """图片/视频感知链路使用的视觉模型。"""
 
     if model_id:
-        spec = require_selection(VISION, model_id)
+        spec = require_selection(
+            VISION, model_id, extra=_workspace_extra_specs(sessions, workspace_id)
+        )
     else:
         spec = resolve_workspace_models(sessions, workspace_id)[1]
-    return _cached_adapter(spec, VISION)
+    return _cached_adapter(
+        spec, VISION, connection=_custom_connection(sessions, workspace_id, spec)
+    )
 
 
 def make_vision_resolver(sessions: Any) -> Callable[[UUID], VisionModel | None]:
@@ -260,23 +457,36 @@ def _probe_image_uri() -> str:
     return "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode("ascii")
 
 
-def probe_model(model_id: str, capability: str) -> dict[str, Any]:
+def probe_model(
+    model_id: str,
+    capability: str,
+    *,
+    sessions: Any = None,
+    workspace_id: UUID | str | None = None,
+) -> dict[str, Any]:
     """对某个模型做一次最小可用性自检。
 
     为什么值得单独做这件事：模型 ID 在国内站与国际站并不一致
     （``glm-4-flash-250414`` 只在国内站有），而且平台会静默地把已下线模型的
     请求路由到别的模型。不实际发一次请求，「Key 对不对」「这个 ID 在不在」
     「这张卡能不能调」都只能靠跑一整次分析去发现——那要等到几十分钟之后。
+
+    ``sessions`` / ``workspace_id`` 用于自建端点：它的地址与密钥存在工作区里，
+    不带上下文就无从构造请求。
     """
 
     started = perf_counter()
     try:
-        spec = require_selection(capability, model_id)
+        spec = require_selection(
+            capability, model_id, extra=_workspace_extra_specs(sessions, workspace_id)
+        )
     except ValueError as exc:
         return {"ok": False, "model": model_id, "capability": capability, "detail": str(exc)}
 
     try:
-        adapter = _cached_adapter(spec, capability)
+        adapter = _cached_adapter(
+            spec, capability, connection=_custom_connection(sessions, workspace_id, spec)
+        )
     except CapabilityUnavailableError as exc:
         return {"ok": False, "model": spec.id, "capability": capability, "detail": str(exc)}
 
@@ -398,23 +608,34 @@ def build_ocr_model() -> Any:
         return None
 
 
-def build_worker() -> RuntimeWorker:
-    settings = AppSettings.from_env()
-    engine = create_db_engine(settings.database_url)
-    sessions = make_session_factory(engine)
-    store = (
-        MinioObjectStore(
+def _build_object_store(settings: AppSettings):
+    """Pick the object-store backend the same way the API process does."""
+
+    if settings.object_store_backend == "minio":
+        return MinioObjectStore(
             endpoint=settings.minio_endpoint,
             access_key=settings.minio_access_key,
             secret_key=settings.minio_secret_key,
             bucket=settings.minio_bucket,
             secure=settings.minio_secure,
         )
-        if settings.object_store_backend == "minio"
-        else InMemoryObjectStore()
-    )
+    if settings.object_store_backend in {"file", "filesystem", "local"}:
+        return FileObjectStore(root=settings.object_store_dir)
+    return InMemoryObjectStore()
+
+
+def build_worker() -> RuntimeWorker:
+    settings = AppSettings.from_env()
+    engine = create_db_engine(settings.database_url)
+    sessions = make_session_factory(engine)
+    store = _build_object_store(settings)
     for line in describe_active_models().items():
         logger.info("模型配置 %s = %s", *line)
+    if os.getenv("EVIDENCECLASS_WARM_MODELS", "").strip() in {"1", "true", "TRUE", "yes"}:
+        # 把 45 秒的权重加载挪到启动阶段，代价是启动变慢、收益是第一个任务不再卡。
+        # 显式开关而不是默认开：结构化任务与 CI 完全不需要权重。
+        logger.info("按 EVIDENCECLASS_WARM_MODELS 预热模型……")
+        warmup_models()
     return RuntimeWorker(
         sessions,
         ObjectStorageService(store, sessions),

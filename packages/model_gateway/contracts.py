@@ -109,11 +109,16 @@ class TeacherObservation(GatewayModel):
 class VisionObservation(GatewayModel):
     frame_id: str = Field(min_length=1)
     visible_student_count: NonNegativeInt
-    focused: NonNegativeInt
-    head_down_reading_or_writing: NonNegativeInt
-    hand_raised: NonNegativeInt
-    discussion: NonNegativeInt
-    distracted: NonNegativeInt
+    #: 行为计数从「必填整数」改为「可空」：单帧里模型往往数得清总人数，却
+    #: 数不清五类行为的分解。以前把它们做成必填，模型只能瞎填 0，而 0 会被
+    #: 引擎当成「实测 0%」写进指标——这正是「全部指标为零」的根因。
+    #: 现在缺省是 None（= 未观测），引擎按 null 处理成「暂无数据」，而不是
+    #: 替模型编一个它从没数出来的 0。这与项目 null-not-zero 的方法论一致。
+    focused: NonNegativeInt | None = None
+    head_down_reading_or_writing: NonNegativeInt | None = None
+    hand_raised: NonNegativeInt | None = None
+    discussion: NonNegativeInt | None = None
+    distracted: NonNegativeInt | None = None
     teacher: TeacherObservation
     evidence: list[str] = Field(min_length=1)
     limitations: list[str] = Field(min_length=1)
@@ -135,13 +140,17 @@ class VisionObservation(GatewayModel):
 
     @model_validator(mode="after")
     def validate_behavior_bounds(self) -> VisionObservation:
-        counts = (
-            self.focused,
-            self.head_down_reading_or_writing,
-            self.hand_raised,
-            self.discussion,
-            self.distracted,
-        )
+        counts = [
+            count
+            for count in (
+                self.focused,
+                self.head_down_reading_or_writing,
+                self.hand_raised,
+                self.discussion,
+                self.distracted,
+            )
+            if count is not None
+        ]
         if any(count > self.visible_student_count for count in counts):
             raise ValueError("behavior count cannot exceed visible_student_count")
         return self
@@ -321,11 +330,11 @@ def vision_output_example() -> str:
             "observation": {
                 "frame_id": "frame-1",
                 "visible_student_count": 0,
-                "focused": 0,
-                "head_down_reading_or_writing": 0,
-                "hand_raised": 0,
-                "discussion": 0,
-                "distracted": 0,
+                "focused": None,
+                "head_down_reading_or_writing": None,
+                "hand_raised": None,
+                "discussion": None,
+                "distracted": None,
                 "teacher": {
                     "teaching": False,
                     "blackboard_writing": False,

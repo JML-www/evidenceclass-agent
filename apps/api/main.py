@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import secrets
@@ -51,6 +52,8 @@ from apps.api.schemas import (
     ModelCatalogResponse,
     ModelCheckRequest,
     ModelCheckResponse,
+    ModelEndpointRequest,
+    ModelEndpointView,
     ModelSelectionRequest,
     PasswordResetAcceptedResponse,
     PasswordResetConfirmRequest,
@@ -77,11 +80,13 @@ from apps.worker.queue import CeleryTaskQueue, InProcessTaskQueue
 from apps.worker.runtime import RuntimeWorker
 from apps.worker.runtime_bootstrap import (
     build_chat_model,
+    clear_adapter_cache,
     describe_active_models,
     make_vision_resolver,
     probe_model,
 )
 from packages.agent_runtime.claim_extraction import claims_from_answer
+from packages.agent_runtime.node_labels import ROLE_LABELS, node_label, node_role
 from packages.agent_runtime.review import ReviewError
 from packages.agent_runtime.state_machines import ReviewDecision
 from packages.agent_runtime.verifier import ClaimVerifier, VerificationResult
@@ -102,13 +107,19 @@ from packages.model_gateway.egress import (
     egress_policy_scope,
     guard_external_call,
     is_external_provider,
+    is_loopback_endpoint,
 )
 from packages.object_storage.service import (
     ObjectStorageService,
     StorageValidationError,
     UploadTicket,
 )
-from packages.object_storage.store import InMemoryObjectStore, MinioObjectStore, ObjectStore
+from packages.object_storage.store import (
+    FileObjectStore,
+    InMemoryObjectStore,
+    MinioObjectStore,
+    ObjectStore,
+)
 from packages.observability import (
     CorrelationContext,
     bind,
@@ -125,6 +136,13 @@ from packages.persistence import (
 )
 from packages.persistence.jobs import JobLifecycleService, ResourceNotFound
 from packages.persistence.local_schema import reconcile_sqlite_schema
+from packages.persistence.model_endpoints import (
+    delete_endpoint,
+    endpoint_specs,
+    get_endpoint,
+    list_endpoints,
+    save_endpoint,
+)
 from packages.persistence.models import (
     AgentRun,
     AgentStep,
@@ -152,9 +170,52 @@ from packages.persistence.policies import (
     set_models,
 )
 from packages.persistence.retention import DEFAULT_JOB_RETENTION, job_deletion_surfaces
+from packages.persistence.recovery import reclaim_interrupted_runs
 from packages.persistence.roles import Role, role_allows
 
 logger = logging.getLogger(__name__)
+
+
+class LoginRateLimiter:
+    """In-memory per-email login failure throttle.
+
+    Production deployments behind a load balancer would replace this with a
+    shared store (Redis), but the single-process local deployment that this
+    project targets can keep the counter in memory.  Failures are recorded per
+    ``email`` and expire after the configured window; a successful login clears
+    them.
+    """
+
+    def __init__(self, *, max_failures: int = 5, window_seconds: int = 900) -> None:
+        self._max_failures = max_failures
+        self._window_seconds = window_seconds
+        self._failures: dict[str, list[float]] = {}
+        self._lock = threading.Lock()
+
+    def _prune(self, key: str, now: float) -> list[float]:
+        cutoff = now - self._window_seconds
+        kept = [stamp for stamp in self._failures.get(key, []) if stamp > cutoff]
+        if kept:
+            self._failures[key] = kept
+        else:
+            self._failures.pop(key, None)
+        return kept
+
+    def is_blocked(self, key: str) -> bool:
+        with self._lock:
+            now = time.time()
+            recent = self._prune(key, now)
+            return len(recent) >= self._max_failures
+
+    def record_failure(self, key: str) -> None:
+        with self._lock:
+            now = time.time()
+            self._prune(key, now)
+            self._failures.setdefault(key, []).append(now)
+
+    def reset(self, key: str) -> None:
+        with self._lock:
+            self._failures.pop(key, None)
 
 
 def _normalize_legacy_confidence(engine: Any) -> None:
@@ -464,13 +525,12 @@ def _describe_database(url: str) -> str:
         path = url[len(prefix) :]
         if path.startswith(":memory:") or path == "":
             return "sqlite 内存库"
-        return "sqlite %s" % Path(path).resolve()
+        return f"sqlite {Path(path).resolve()}"
     return url.split("@")[-1] if "@" in url else url
 
 
-def _job_response(job: AnalysisJob) -> JobResponse:
+def _job_response(job: AnalysisJob, evidence_count: int | None = None) -> JobResponse:
     metadata = job.request_json.get("metadata", {}) if isinstance(job.request_json, dict) else {}
-    title = metadata.get("title") if isinstance(metadata, dict) else None
     # 历史失败记录只存了 error_code（早期还存的是异常类名），没有结构化字段。
     # 这里用失败目录补算，使老记录也能显示正确的处置动作，而不必回填整张表。
     category = job.error_category
@@ -488,7 +548,7 @@ def _job_response(job: AnalysisJob) -> JobResponse:
     return JobResponse(
         job_id=job.id,
         workspace_id=job.workspace_id,
-        title=str(title or job.request_json.get("goal") or f"分析任务 · {str(job.id)[:8]}"),
+        title=_job_title(job, metadata),
         mode=job.mode,
         status=job.status,
         progress=job.progress,
@@ -502,7 +562,47 @@ def _job_response(job: AnalysisJob) -> JobResponse:
         error_hint=hint,
         failed_stage=job.failed_stage,
         attempt=int(job.attempt or 1),
+        evidence_count=evidence_count,
     )
+
+
+#: 前端历史上会把这些占位串当标题提交上来。它们出现在侧栏里就是十条一样的
+#: 「未命名课堂分析」，用户没法据此找回任何一次任务。
+_PLACEHOLDER_TITLES = {
+    "未命名课堂分析",
+    "未命名",
+    "分析",
+    "分析任务",
+    "无标题",
+    "undefined",
+    "null",
+}
+
+_MODE_TITLES = {"image": "单图分析", "video": "视频分析", "structured": "结构化分析"}
+
+
+def _job_title(job: AnalysisJob, metadata: Any) -> str:
+    """给任务一个**可辨识**的标题。
+
+    优先级：显式标题 → 上传文件名 → 用户目标 → 模式 + 创建时间。
+    最后一级是兜底，但即使兜底也要能区分两次任务，所以带上时间而不是只写
+    「未命名课堂分析」。
+    """
+
+    candidates: list[Any] = []
+    if isinstance(metadata, dict):
+        candidates.append(metadata.get("title"))
+        candidates.append(metadata.get("filename"))
+        candidates.append(metadata.get("original_filename"))
+    if isinstance(job.request_json, dict):
+        candidates.append(job.request_json.get("goal"))
+    for raw in candidates:
+        text = str(raw or "").strip()
+        if text and text not in _PLACEHOLDER_TITLES:
+            return text
+    stamp = job.created_at.strftime("%m-%d %H:%M") if job.created_at else ""
+    base = _MODE_TITLES.get(str(job.mode), "课堂分析")
+    return f"{base} · {stamp}" if stamp else f"{base} · {str(job.id)[:8]}"
 
 
 def _message_response(message: Message) -> MessageResponse:
@@ -581,6 +681,41 @@ def _workspace_id(session: Session, user_id: UUID, requested: str | None = None)
     if owner is None:
         raise APIError("WORKSPACE_REQUIRED", "user has no workspace", status_code=403)
     return owner
+
+
+def _transfer_url(presigned: str, local_path: str) -> str:
+    """把进程内对象存储的占位地址换成本地传输端点。
+
+    MinIO 模式返回的是真正可用的预签名地址（http/https），原样透出；
+    其它后端返回的是浏览器**打不开**的占位地址（``memory://``、``file://``），
+    一律换成 API 自己的端点。
+
+    这里原先只认 ``memory://``，于是文件后端的 ``file://…`` 原样发给了前端，
+    浏览器报 ``URL scheme "file" is not supported``，结果页整块空着——
+    看起来像前端没实现下载，实际是地址给错了。
+    """
+
+    return presigned if presigned.startswith(("http://", "https://")) else local_path
+
+
+def _object_missing_error(kind: str) -> APIError:
+    """存储里查不到对象时给前端的答复。
+
+    直接把 ``KeyError`` 抛出去会变成 500，界面只能显示「暂时无法加载数据」，
+    用户既不知道发生了什么、也不知道下一步做什么。这种情况其实很常见：
+    本地文件对象的目录被清理过、或者换了机器但库还留着旧行。
+    """
+
+    return APIError(
+        "OBJECT_MISSING",
+        (
+            f"{kind}的原始文件已不在当前存储中（本机对象目录可能被清理过，"
+            "或数据库来自另一台机器）。重新运行该任务可重新生成产物；"
+            "来源素材需要重新上传。"
+        ),
+        status_code=404,
+        details={"kind": kind},
+    )
 
 
 def _extract_frame_png(raw: bytes, asset_mime: str, at_seconds: float) -> bytes:
@@ -686,6 +821,8 @@ def create_app(
                 bucket=settings.minio_bucket,
                 secure=settings.minio_secure,
             )
+        elif settings.object_store_backend in {"file", "filesystem", "local"}:
+            store = FileObjectStore(root=settings.object_store_dir)
         else:
             store = InMemoryObjectStore()
     storage = ObjectStorageService(store, session_factory)
@@ -729,7 +866,7 @@ def create_app(
     # Route the durable worker event writes through the notifying service so the
     # SSE notification channel learns about them without touching packages/worker.
     worker._events = events
-    tokens = TokenService(settings.auth_secret)
+    tokens = TokenService(settings.auth_secret, ttl_seconds=settings.auth_token_ttl_seconds)
     guard = QueueGuard(
         AdmissionLimits(
             max_queued_per_workspace=settings.queue_max_queued_per_workspace,
@@ -756,6 +893,25 @@ def create_app(
 
         if pending_bootstrap is not None:
             _bootstrap_schema(pending_bootstrap)
+        # 上一次进程可能是被 Ctrl+C / 关机结束的：库里会留下 RUNNING 任务和
+        # active_slot='active' 的运行记录，界面表现为「永远转圈、也没有重新运行按钮」。
+        #
+        # 必须放在 lifespan 而不是构造期：构造发生在本模块导入时，那时数据库
+        # 结构可能还没建好（测试、首次启动都是这种情况），在这里写库会直接炸在
+        # 导入阶段。回收本身是增强，失败也只记一条日志——不能让「收尾没做成」
+        # 变成「服务起不来」。
+        if settings.worker_mode != "celery":
+            try:
+                reclaimed = reclaim_interrupted_runs(session_factory)
+            except Exception as exc:  # noqa: BLE001 - 回收失败不该阻塞启动
+                logger.warning("回收被中断的运行失败（不影响启动）：%s", exc)
+            else:
+                if reclaimed:
+                    logger.warning(
+                        "回收了 %d 个被中断的运行（服务上次停止时未收尾）：%s",
+                        len(reclaimed),
+                        ", ".join(reclaimed[:5]),
+                    )
         # 启动时把「这个进程能用哪些模型」打成一行日志。模型来源现在既有云端
         # 也有本地，「明明选了云端却一直在跑占位模型」这类问题如果只能靠读代码
         # 才能发现，那就等于没有可观测性。
@@ -1114,15 +1270,29 @@ def create_app(
             ) from exc
         return {"status": "ready"}
 
+    login_limiter = LoginRateLimiter(
+        max_failures=settings.login_max_failures,
+        window_seconds=settings.login_failure_window_seconds,
+    )
+
     @app.post("/api/v1/auth/login", response_model=LoginResponse)
     def login(payload: LoginRequest) -> LoginResponse:
+        email = payload.email.strip().casefold()
+        if login_limiter.is_blocked(email):
+            raise APIError(
+                "LOGIN_THROTTLED",
+                "登录失败次数过多，请稍后再试",
+                status_code=429,
+                retryable=True,
+            )
         with session_factory() as session:
-            user = session.scalar(select(User).where(User.email == payload.email))
+            user = session.scalar(select(User).where(User.email == email))
             if (
                 user is None
                 or user.status != "ACTIVE"
                 or not verify_password(payload.password, user.password_hash)
             ):
+                login_limiter.record_failure(email)
                 raise APIError(
                     "INVALID_CREDENTIALS", "email or password is incorrect", status_code=401
                 )
@@ -1136,6 +1306,7 @@ def create_app(
                 .where(Workspace.owner_id == user.id)
                 .order_by(Workspace.created_at.asc())
             )
+            login_limiter.reset(email)
             token = tokens.issue(user_id=user.id, workspace_id=workspace)
             return LoginResponse(access_token=token, user_id=user.id, workspace_id=workspace)
 
@@ -1196,6 +1367,127 @@ def create_app(
                 "workspace_name": workspace.name if workspace is not None else None,
                 "role": member.role if member is not None else "OWNER",
             }
+
+    @app.get("/api/v1/system/info")
+    def system_info(sc=Depends(scope)) -> dict[str, Any]:
+        """运行环境自述。
+
+        设置页原先把「后端服务与 PostgreSQL」写死，而本地零依赖模式跑的是
+        SQLite + 文件对象存储——界面在陈述一件不成立的事，用户拿它排查问题会被带偏。
+        这里按实际配置回答，并把「对象存储是内存态」这类隐患直接说出来。
+        """
+
+        url = str(getattr(settings, "database_url", ""))
+        scheme = url.split(":", 1)[0].lower()
+        database_label = {
+            "sqlite": "SQLite 单文件（本地模式）",
+            "postgres": "PostgreSQL",
+            "postgresql": "PostgreSQL",
+        }.get(scheme, scheme or "未知")
+        backend = str(getattr(settings, "object_store_backend", "") or "memory")
+        store_label = {
+            "file": "本地文件目录（重启不丢）",
+            "memory": "进程内内存（重启即丢）",
+            "minio": "MinIO 对象存储",
+            "s3": "S3 兼容对象存储",
+        }.get(backend, backend)
+        worker_mode = str(getattr(settings, "worker_mode", ""))
+        worker_label = {
+            "inline": "API 进程内执行",
+            "celery": "Celery 队列",
+            "manual": "手动触发",
+        }.get(worker_mode, worker_mode)
+        return {
+            "database": scheme or "unknown",
+            "database_label": database_label,
+            "object_store": backend,
+            "object_store_label": store_label,
+            # 内存态对象存储重启即丢产物，界面应显式提示，而不是等用户丢数据才发现。
+            "object_store_durable": backend != "memory",
+            "worker_mode": worker_mode,
+            "worker_label": worker_label,
+            # 进程内执行时 API 与 worker 抢同一份资源，并发上限也不同，值得写明。
+            "worker_isolated": worker_mode != "inline",
+        }
+
+    @app.get("/api/v1/evaluation/summary")
+    def evaluation_summary(sc=Depends(scope)) -> dict[str, Any]:
+        """评测数据集与评测运行的真实情况。
+
+        评测页原先在组件里写死「感知 52 / 检索 40 / Agent 50 条样本」，而
+        `evals/datasets/manifest.v1.json` 写的是 142 / 40 / 50 —— 界面上的数字与
+        它声称的来源对不上。这里直接读清单与文件本身，逐项给出「声明 / 实际 / 是否一致」，
+        不一致就显式标红，避免再出现「页面自己编一个数」的情况。
+        """
+
+        from packages.persistence.models import EvaluationRun
+
+        root = Path(__file__).resolve().parents[2]
+        manifest_path = root / "evals" / "datasets" / "manifest.v1.json"
+        if not manifest_path.exists():
+            return {
+                "available": False,
+                "reason": f"找不到数据集清单：{manifest_path.relative_to(root).as_posix()}",
+                "datasets": [],
+                "runs_total": 0,
+                "runs": [],
+            }
+
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        datasets: list[dict[str, Any]] = []
+        for item in manifest.get("datasets", []):
+            rel = str(item.get("path", ""))
+            declared = int(item.get("records", 0))
+            file_path = root / rel
+            actual = 0
+            digest = ""
+            if file_path.exists():
+                payload = file_path.read_bytes()
+                actual = sum(1 for line in payload.splitlines() if line.strip())
+                digest = sha256(payload).hexdigest()[:12]
+            datasets.append(
+                {
+                    "name": str(item.get("name", rel)),
+                    "path": rel,
+                    "declared_records": declared,
+                    "actual_records": actual,
+                    "verified": bool(rel) and actual == declared,
+                    "sha256_prefix": digest,
+                }
+            )
+
+        with session_factory() as session:
+            total = session.scalar(select(func.count()).select_from(EvaluationRun)) or 0
+            rows = session.scalars(
+                select(EvaluationRun).order_by(EvaluationRun.created_at.desc()).limit(5)
+            ).all()
+            runs = [
+                {
+                    "dataset_version": row.dataset_version,
+                    "system_version": row.system_version,
+                    "metrics": row.metrics_json,
+                    "created_at": row.created_at.isoformat() if row.created_at else None,
+                }
+                for row in rows
+            ]
+
+        return {
+            "available": True,
+            "manifest": {
+                "version": manifest.get("dataset_version"),
+                "created_at": manifest.get("created_at"),
+                "updated_at": manifest.get("updated_at"),
+                "synthetic": bool(manifest.get("synthetic", False)),
+                "authorization_status": manifest.get("authorization_status"),
+                "private_assets": bool(manifest.get("private_assets", False)),
+                "splits": manifest.get("splits", {}),
+            },
+            "datasets": datasets,
+            # 全一致才算通过：清单是给人看的，文件才是事实。
+            "all_verified": bool(datasets) and all(item["verified"] for item in datasets),
+            "runs_total": int(total),
+            "runs": runs,
+        }
 
     # ------------------------------------------------------------ 忘记密码
     #: 验证码有效期与位数。
@@ -1374,7 +1666,7 @@ def create_app(
             if len(existing) >= settings.max_workspaces_per_user:
                 raise APIError(
                     "WORKSPACE_LIMIT_REACHED",
-                    "工作空间数量已达上限（%d 个）" % settings.max_workspaces_per_user,
+                    f"工作空间数量已达上限（{settings.max_workspaces_per_user} 个）",
                     status_code=409,
                 )
             workspace = Workspace(id=uuid4(), name=name, owner_id=user_id)
@@ -1554,13 +1846,28 @@ def create_app(
         with session_factory() as session:
             selected_chat, selected_vision = resolve_models(session, workspace_id)
             egress_policy = resolve_egress_policy(session, workspace_id)
-        chat_spec = require_selection(TEXT, selected_chat)
-        vision_spec = require_selection(VISION, selected_vision)
+            # 自建端点的条目也要出现在下拉里，否则用户保存完端点却选不到它。
+            extra = endpoint_specs(session, workspace_id)
+            endpoints = [
+                {
+                    "id": str(row.id),
+                    "label": row.label,
+                    "base_url": row.base_url,
+                    "text_model": row.text_model,
+                    "vision_model": row.vision_model,
+                    # 密钥不回传。界面只需要知道「有没有填过」，
+                    # 回传明文等于把密钥送到浏览器缓存、开发者工具与代理日志里。
+                    "has_api_key": bool(row.api_key),
+                }
+                for row in list_endpoints(session, workspace_id)
+            ]
+        chat_spec = require_selection(TEXT, selected_chat, extra=extra)
+        vision_spec = require_selection(VISION, selected_vision, extra=extra)
         environment = describe_active_models()
         return {
             "workspace_id": str(workspace_id),
-            "text_models": public_view(TEXT),
-            "vision_models": public_view(VISION),
+            "text_models": public_view(TEXT, extra=extra),
+            "vision_models": public_view(VISION, extra=extra),
             "chat_model": chat_spec.id,
             "vision_model": vision_spec.id,
             "selected_chat_model": selected_chat,
@@ -1570,6 +1877,7 @@ def create_app(
             "local_qwen_configured": environment["local_qwen_configured"],
             "funasr_base_url": environment["funasr_base_url"],
             "egress_policy": egress_policy,
+            "endpoints": endpoints,
         }
 
     @app.put("/api/v1/models", response_model=ModelCatalogResponse)
@@ -1585,8 +1893,10 @@ def create_app(
 
         _, workspace_id = sc
         try:
-            chat_spec = require_selection(TEXT, payload.chat_model)
-            vision_spec = require_selection(VISION, payload.vision_model)
+            with session_factory() as session:
+                extra = endpoint_specs(session, workspace_id)
+            chat_spec = require_selection(TEXT, payload.chat_model, extra=extra)
+            vision_spec = require_selection(VISION, payload.vision_model, extra=extra)
         except ValueError as exc:
             raise APIError("MODEL_NOT_SELECTABLE", str(exc), status_code=422) from exc
         with session_factory() as session, session.begin():
@@ -1623,7 +1933,14 @@ def create_app(
             with session_factory() as session:
                 policy = resolve_egress_policy(session, workspace_id)
             with egress_policy_scope(policy):
-                return probe_model(payload.model, payload.capability)
+                # 带上工作区上下文：自建端点的地址与密钥存在库里，
+                # 不带上下文时它只会被判成「目录里没有这个模型」。
+                return probe_model(
+                    payload.model,
+                    payload.capability,
+                    sessions=session_factory,
+                    workspace_id=workspace_id,
+                )
         except Exception as exc:  # noqa: BLE001 - 自检接口本身不应 500
             logger.warning("模型自检失败：%s", exc)
             return {
@@ -1632,6 +1949,125 @@ def create_app(
                 "capability": payload.capability,
                 "detail": f"{type(exc).__name__}: {exc}",
             }
+
+    # ------------------------------------------------------------ 自建模型端点
+    #
+    # 这一段存在的唯一目的：**换基底模型不需要改代码、不需要重启**。
+    # 端点行只存连接信息；下拉里的条目由它派生（catalog.custom_specs），
+    # 所以保存完端点、下一次读 /models 就能选到它。
+
+    def _endpoint_view(row: Any) -> dict[str, Any]:
+        return {
+            "id": str(row.id),
+            "label": row.label,
+            "base_url": row.base_url,
+            "text_model": row.text_model,
+            "vision_model": row.vision_model,
+            "has_api_key": bool(row.api_key),
+        }
+
+    def _require_endpoint_models(payload: ModelEndpointRequest) -> None:
+        """至少一个模型名。两个都空等于存了一条谁也用不上的端点。"""
+
+        if not (payload.text_model or "").strip() and not (
+            payload.vision_model or ""
+        ).strip():
+            raise APIError(
+                "ENDPOINT_EMPTY",
+                "至少填写一个模型名（文本或视觉）。两个都空的话，这条端点无法用于任何分析。",
+                status_code=422,
+            )
+
+    @app.post(
+        "/api/v1/model-endpoints", response_model=ModelEndpointView, status_code=201
+    )
+    def create_model_endpoint(
+        payload: ModelEndpointRequest,
+        sc=Depends(require_permission("workspace:manage")),
+    ) -> dict[str, Any]:
+        """保存一条自建端点。保存后它立刻出现在模型下拉里。"""
+
+        _, workspace_id = sc
+        _require_endpoint_models(payload)
+        try:
+            with session_factory() as session, session.begin():
+                row = save_endpoint(
+                    session,
+                    workspace_id,
+                    label=payload.label,
+                    base_url=payload.base_url,
+                    api_key=payload.api_key,
+                    text_model=payload.text_model,
+                    vision_model=payload.vision_model,
+                )
+                view = _endpoint_view(row)
+        except IntegrityError as exc:
+            raise APIError(
+                "ENDPOINT_LABEL_TAKEN",
+                f"已经有同名端点「{payload.label}」，换一个名字再保存。",
+                status_code=409,
+            ) from exc
+        # 旧客户端可能指向同一个 base_url 但不同模型名；清掉缓存最省事，
+        # 代价只是下一次调用重建一个 HTTP 客户端。
+        clear_adapter_cache()
+        return view
+
+    @app.put("/api/v1/model-endpoints/{endpoint_id}", response_model=ModelEndpointView)
+    def update_model_endpoint(
+        endpoint_id: UUID,
+        payload: ModelEndpointRequest,
+        sc=Depends(require_permission("workspace:manage")),
+    ) -> dict[str, Any]:
+        _, workspace_id = sc
+        _require_endpoint_models(payload)
+        try:
+            with session_factory() as session, session.begin():
+                row = save_endpoint(
+                    session,
+                    workspace_id,
+                    endpoint_id=endpoint_id,
+                    label=payload.label,
+                    base_url=payload.base_url,
+                    api_key=payload.api_key,
+                    text_model=payload.text_model,
+                    vision_model=payload.vision_model,
+                )
+                view = _endpoint_view(row)
+        except LookupError as exc:
+            raise APIError("ENDPOINT_NOT_FOUND", "端点不存在", status_code=404) from exc
+        except IntegrityError as exc:
+            raise APIError(
+                "ENDPOINT_LABEL_TAKEN",
+                f"已经有同名端点「{payload.label}」，换一个名字再保存。",
+                status_code=409,
+            ) from exc
+        clear_adapter_cache()
+        return view
+
+    @app.delete("/api/v1/model-endpoints/{endpoint_id}", status_code=204)
+    def remove_model_endpoint(
+        endpoint_id: UUID,
+        sc=Depends(require_permission("workspace:manage")),
+    ) -> Response:
+        """删除端点。正被选为当前模型时拒绝——否则下一次跑任务才发现模型没了。"""
+
+        _, workspace_id = sc
+        with session_factory() as session, session.begin():
+            row = get_endpoint(session, workspace_id, endpoint_id)
+            if row is None:
+                raise APIError("ENDPOINT_NOT_FOUND", "端点不存在", status_code=404)
+            chat_id, vision_id = resolve_models(session, workspace_id)
+            prefix = f"custom:{endpoint_id}:"
+            in_use = [item for item in (chat_id, vision_id) if (item or "").startswith(prefix)]
+            if in_use:
+                raise APIError(
+                    "ENDPOINT_IN_USE",
+                    "该端点正被选为当前模型。请先在「模型能力」里改成别的模型，再删除。",
+                    status_code=409,
+                )
+            delete_endpoint(session, workspace_id, endpoint_id)
+        clear_adapter_cache()
+        return Response(status_code=204)
 
     @app.post("/api/v1/jobs", response_model=JobResponse, status_code=201)
     def create_job(
@@ -1662,7 +2098,18 @@ def create_app(
                 .where(AnalysisJob.workspace_id == workspace_id, AnalysisJob.deleted_at.is_(None))
                 .order_by(AnalysisJob.created_at.desc())
             ).all()
-            return [_job_response(job) for job in jobs]
+            # 一次分组查询取齐证据条数。逐任务查会变成 N+1：14 个任务就是 15 次往返，
+            # 而列表页只是要显示一列数字。
+            counts: dict[Any, int] = {}
+            if jobs:
+                counts = dict(
+                    session.execute(
+                        select(EvidenceItem.job_id, func.count())
+                        .where(EvidenceItem.job_id.in_([job.id for job in jobs]))
+                        .group_by(EvidenceItem.job_id)
+                    ).all()
+                )
+            return [_job_response(job, evidence_count=counts.get(job.id, 0)) for job in jobs]
 
     @app.get("/api/v1/jobs/{job_id}", response_model=JobResponse)
     def read_job(job_id: UUID, sc=Depends(scope)):
@@ -1908,16 +2355,6 @@ def create_app(
                 }
         return Response(status_code=204)
 
-    def _transfer_url(presigned: str, local_path: str) -> str:
-        """把进程内对象存储的占位地址换成本地传输端点。
-
-        MinIO 模式返回的是真正可用的预签名地址，原样透出；本地零依赖模式
-        返回的是 ``memory://`` 占位符，浏览器打不开——换成 API 自己的端点，
-        上传与下载才能在没有对象存储服务时照常工作。
-        """
-
-        return local_path if presigned.startswith("memory://") else presigned
-
     @app.put("/api/v1/jobs/{job_id}/assets/uploads/{upload_id}/blob")
     async def upload_asset_blob(
         job_id: UUID,
@@ -1968,7 +2405,10 @@ def create_app(
             if asset is None or asset.job_id != job_id:
                 raise APIError("RESOURCE_NOT_FOUND", "asset not found", status_code=404)
             mime = asset.mime
-        raw = storage.read_asset(workspace_id=workspace_id, asset_id=asset_id)
+        try:
+            raw = storage.read_asset(workspace_id=workspace_id, asset_id=asset_id)
+        except KeyError as exc:
+            raise _object_missing_error("素材") from exc
         return Response(
             content=raw,
             media_type=mime,
@@ -1988,7 +2428,10 @@ def create_app(
             if artifact is None or artifact.job_id != job_id:
                 raise APIError("RESOURCE_NOT_FOUND", "artifact not found", status_code=404)
             mime = artifact.mime
-        raw = storage.read_artifact(workspace_id=workspace_id, artifact_id=artifact_id)
+        try:
+            raw = storage.read_artifact(workspace_id=workspace_id, artifact_id=artifact_id)
+        except KeyError as exc:
+            raise _object_missing_error("产物") from exc
         return Response(
             content=raw,
             media_type=mime,
@@ -2091,7 +2534,10 @@ def create_app(
             asset_id = asset.id
             asset_mime = asset.mime
 
-        raw = storage.read_asset(workspace_id=workspace_id, asset_id=asset_id)
+        try:
+            raw = storage.read_asset(workspace_id=workspace_id, asset_id=asset_id)
+        except KeyError as exc:
+            raise _object_missing_error("来源素材") from exc
         png = _extract_frame_png(raw, asset_mime, at)
         return Response(
             content=png,
@@ -2125,6 +2571,22 @@ def create_app(
                 }
                 for item in items
             ]
+
+    @app.get("/api/v1/jobs/{job_id}/model-calls")
+    def list_model_calls(job_id: UUID, sc=Depends(scope)):
+        """按模型汇总本任务的真实调用（次数 / 失败 / 平均耗时 / 用量）。
+
+        这是「换基底模型有没有生效」的唯一凭据：设置页说选了某个模型不算数，
+        这条任务实际调了哪个 Provider 与模型才算数。没有记录时返回
+        ``recorded=false``，而不是一个看起来正常的空统计。
+        """
+
+        from packages.observability.model_ledger import summarize
+
+        _user, workspace_id = sc
+        with session_factory() as session:
+            get_job(session, job_id, workspace_id)
+            return summarize(session, job_id)
 
     @app.get("/api/v1/jobs/{job_id}/artifacts", response_model=list[ArtifactResponse])
     def list_artifacts(job_id: UUID, sc=Depends(scope)):
@@ -2176,6 +2638,14 @@ def create_app(
                 {
                     "step_id": str(s.id),
                     "node": s.node,
+                    # 中文标签随步骤一起下发：前端不该维护一份节点名到中文的
+                    # 映射（那会与 worker 的事件文案漂移），也不该把节点名
+                    # 直接印在界面上。
+                    "label": node_label(str(s.node)),
+                    # 这一步属于哪个智能体。界面靠它把一串节点还原成
+                    # 「观测者 → 计算者 → 表述者 → 校验门」的协作链。
+                    "role": node_role(str(s.node)),
+                    "role_label": ROLE_LABELS[node_role(str(s.node))],
                     "status": s.status,
                     "input_hash": s.input_hash,
                     "output_hash": s.output_hash,
@@ -2648,6 +3118,56 @@ def create_app(
         return answer, used, limits, _describe_answer_source(model)
 
     @staticmethod
+    def _load_analysis_result(
+        session: Session, workspace_id: UUID, job_id: UUID, evidence: list[Any]
+    ) -> dict[str, Any] | None:
+        """Load the deterministic engine result for the conversation's job.
+
+        The publication gate cross-checks every number in a model answer against
+        this result.  Read the persisted ``analysis_result`` artifact first; when
+        the object store is memory-backed (or the artifact predates persistence)
+        it may be gone after a restart, so rebuild a conservative stand-in from
+        the durable ``EvidenceItem`` rows.  That stand-in still contains every
+        fact and visible-person count, so descriptive answers stay grounded while
+        invented metric numbers remain unverifiable.
+        """
+
+        from packages.persistence.models import Artifact
+
+        artifact = session.scalar(
+            select(Artifact)
+            .where(Artifact.job_id == job_id, Artifact.kind == "analysis_result")
+            .order_by(Artifact.created_at.desc())
+        )
+        if artifact is not None:
+            try:
+                raw = storage.read_artifact(
+                    workspace_id=workspace_id, artifact_id=artifact.id
+                )
+                parsed = json.loads(raw.decode("utf-8"))
+                if isinstance(parsed, dict):
+                    return parsed
+            except Exception as exc:  # noqa: BLE001 - 产物丢失时退回可重建兜底
+                logger.warning("无法读取 analysis_result 产物，改用证据重建：%s", exc)
+        if not evidence:
+            return None
+        visible = [item.visible_person_count for item in evidence]
+        visible = [value for value in visible if isinstance(value, int) and value >= 0]
+        return {
+            "schemaVersion": "engine.v0.1",
+            "summary": {"metrics": {}},
+            "courseInfo": {"studentCount": max(visible) if visible else 0},
+            "evidence": [
+                {
+                    "evidence_id": str(item.evidence_id),
+                    "source_ref": item.source_ref,
+                    "fact": item.fact,
+                    "visible_person_count": item.visible_person_count,
+                }
+                for item in evidence
+            ],
+        }
+
     def _answer_for_question(
         session: Session, conversation: Conversation, question: str, workspace_id: UUID
     ) -> tuple[str, list[dict[str, Any]], bool, str, list[str]]:
@@ -2677,12 +3197,20 @@ def create_app(
                 limitations + ["不支持个体诊断、排名、处分或绩效推断"],
             )
         evidence = []
+        job_mode = "video"
+        analysis_result = None
         if conversation.job_id is not None:
             evidence = session.scalars(
                 select(EvidenceItem)
                 .where(EvidenceItem.job_id == conversation.job_id)
                 .order_by(EvidenceItem.created_at.asc())
             ).all()
+            job = session.get(AnalysisJob, conversation.job_id)
+            if job is not None and job.mode in {"image", "video"}:
+                job_mode = job.mode
+            analysis_result = _load_analysis_result(
+                session, workspace_id, conversation.job_id, list(evidence)
+            )
         if evidence:
             citation_pool = [
                 {
@@ -2705,8 +3233,9 @@ def create_app(
                     answer=answer,
                     used_evidence_ids=used_ids,
                     evidence=evidence,
-                    mode=str(conversation.job_id and "video" or "video"),
+                    mode=job_mode,
                     workspace_id=workspace_id,
+                    analysis_result=analysis_result,
                     # 时序断言需要一条有序、带时间戳的证据链。把每条证据的
                     # 全局毫秒时间轴交给校验门，使「教师随后走到后排」这类
                     # 断言在证据缺时间戳时无法发布。

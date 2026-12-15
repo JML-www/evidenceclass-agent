@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+from pathlib import Path
 from uuid import UUID, uuid4
 
 from fastapi.testclient import TestClient
@@ -10,9 +11,13 @@ from apps.api.config import AppSettings
 from apps.api.main import create_app
 from apps.worker.queue import InProcessTaskQueue
 from apps.worker.runtime import RuntimeWorker
+from packages.object_storage import ObjectStorageService
 from packages.object_storage.store import InMemoryObjectStore
 from packages.persistence import Base, create_db_engine, make_session_factory
 from packages.persistence.models import User, Workspace, WorkspaceMember
+
+#: structured 任务的上传素材：一份真实引擎负载，跑得出指标与五件产物。
+FIXTURE = Path(__file__).resolve().parents[3] / "fixtures" / "structured" / "video-demo.json"
 
 
 def _client(tmp_path):
@@ -34,7 +39,9 @@ def _client(tmp_path):
         session.flush()
         session.add(WorkspaceMember(workspace_id=workspace_id, user_id=user_id, role="OWNER"))
     store = InMemoryObjectStore()
-    worker = RuntimeWorker(sessions)
+    # 图现在「没有输入就失败」，所以 worker 必须能读素材：没有对象存储的 worker
+    # 只能跑出一个 ERRORED，那是正确行为，但测不出 API 的正常链路。
+    worker = RuntimeWorker(sessions, ObjectStorageService(store, sessions))
     queue = InProcessTaskQueue(worker, auto_run=False)
     app = create_app(
         AppSettings(
@@ -66,16 +73,18 @@ def test_stage8_auth_jobs_worker_events_and_idempotency(tmp_path):
     token = _token(client)
     headers = {"Authorization": f"Bearer {token}", "Idempotency-Key": "create-1"}
 
+    # 用 structured 任务：素材就是一份 JSON 负载，不需要视觉模型，
+    # 这样这条用例测的是 API 与队列的链路，而不是模型能力。
     first = client.post(
         "/api/v1/jobs",
         headers=headers,
-        json={"mode": "image", "goal": "summarize visible evidence"},
+        json={"mode": "structured", "goal": "summarize visible evidence"},
     )
     assert first.status_code == 201
     replay = client.post(
         "/api/v1/jobs",
         headers=headers,
-        json={"mode": "image", "goal": "summarize visible evidence"},
+        json={"mode": "structured", "goal": "summarize visible evidence"},
     )
     assert replay.status_code == 201
     assert replay.json()["job_id"] == first.json()["job_id"]
@@ -84,6 +93,25 @@ def test_stage8_auth_jobs_worker_events_and_idempotency(tmp_path):
     )
     assert conflict.status_code == 409
     job_id = first.json()["job_id"]
+    # 没有素材，图就是「无输入」→ 按新契约必须失败。所以先把负载传上去。
+    payload = FIXTURE.read_bytes()
+    upload_init = client.post(
+        f"/api/v1/jobs/{job_id}/assets/uploads",
+        headers=headers,
+        json={"expected_mime": "application/json", "max_size_bytes": 1_000_000},
+    )
+    assert upload_init.status_code == 201
+    ticket = upload_init.json()
+    _store.put(ticket["object_key"], payload, "application/json")
+    upload_done = client.post(
+        f"/api/v1/jobs/{job_id}/assets/uploads/{ticket['upload_id']}/complete",
+        headers=headers,
+        json={
+            "expected_size_bytes": len(payload),
+            "expected_sha256": hashlib.sha256(payload).hexdigest(),
+        },
+    )
+    assert upload_done.status_code == 200
     started = client.post(
         f"/api/v1/jobs/{job_id}/start",
         headers={**headers, "Idempotency-Key": "start-1"},

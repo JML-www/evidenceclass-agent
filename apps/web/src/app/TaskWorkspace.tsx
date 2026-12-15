@@ -129,8 +129,9 @@ export function TaskWorkspace() {
           className="agent-icon-button agent-menu-button"
           aria-label="切换导航"
           onClick={() => {
-            const shell = document.querySelector('.agent-shell')
-            shell?.classList.toggle('rail-open')
+            // 不要直接改 DOM 类名：遮罩层是 React 渲染的，绕过状态的结果是
+            // 「侧栏出来了、遮罩没出来」，点空白处也关不掉。交给外壳统一处理。
+            window.dispatchEvent(new CustomEvent('evidenceclass:toggle-rail'))
           }}
         >
           <IconMenu />
@@ -146,8 +147,14 @@ export function TaskWorkspace() {
           <div className="agent-context-meta">
             {displayJob && <StatusBadge status={displayJob.status} />}
             {displayJob && <span>{modeText[displayJob.mode]}</span>}
-            {displayJob && <span>{displayJob.progress}%</span>}
-            {displayJob && <span>{displayJob.evidenceCount} 条证据</span>}
+            {/* 只有真正在跑时才显示百分比：终态显示 100% 会让「失败」看起来像「跑完了」。 */}
+            {displayJob && isLiveStatus(displayJob.status) && (
+              <span>{displayJob.progress}%</span>
+            )}
+            {/* 详情接口不返回证据条数（0 与「未知」无法区分），没有就不写。 */}
+            {displayJob && displayJob.evidenceCount > 0 && (
+              <span>{displayJob.evidenceCount} 条证据</span>
+            )}
             {running && <span>当前：{running.label}</span>}
           </div>
         </div>

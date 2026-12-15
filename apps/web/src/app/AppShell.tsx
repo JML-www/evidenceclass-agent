@@ -13,6 +13,7 @@ import {
   resetWorkspaceScopedState,
   setCurrentWorkspace,
 } from '../api/client'
+import { BrandMark } from '../components'
 import {
   IconCheck,
   IconChevronDown,
@@ -26,9 +27,9 @@ import {
 import {
   POLL_INTERVAL,
   isLiveStatus,
+  modeText,
   relativeTime,
   shouldPoll,
-  shortId,
   statusText,
   statusTone,
   toolItems,
@@ -126,6 +127,14 @@ export function AppShell() {
     return () => window.removeEventListener('resize', onResize)
   }, [])
 
+  // 任务工作台里的汉堡按钮通过事件请求开合：它不在外壳组件树内，
+  // 直接改 DOM 类名会绕过 React 状态，遮罩层就不会出现。
+  React.useEffect(() => {
+    const toggle = () => setRailOpen(value => !value)
+    window.addEventListener('evidenceclass:toggle-rail', toggle)
+    return () => window.removeEventListener('evidenceclass:toggle-rail', toggle)
+  }, [])
+
   React.useEffect(() => {
     if (!accountOpen) return
     const close = () => setAccountOpen(false)
@@ -204,21 +213,26 @@ export function AppShell() {
     <div className={railOpen ? 'agent-shell rail-open' : 'agent-shell'}>
       <aside className="agent-rail">
         <div className="agent-rail-head">
-          <span className="agent-brand-mark">灵</span>
-          <span style={{ flex: '1 1 auto', minWidth: 0 }}>
+          <BrandMark size={30} />
+          <span className="agent-rail-brand">
             <b>灵眸智课</b>
             <small>EvidenceClass Agent</small>
           </span>
         </div>
 
-        <Link className="agent-cta" to="/new">
+        <Link className="agent-cta" to="/chat">
           <IconNew size={16} />
-          新建分析
+          对话式工作台
+        </Link>
+
+        <Link className="agent-cta agent-cta--ghost" to="/new">
+          <IconNew size={16} />
+          表单式新建
         </Link>
 
         <div className="agent-rail-label">
           <span>任务</span>
-          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+          <span className="agent-rail-label-actions">
             <button
               aria-label="刷新任务列表"
               onClick={() => jobsQuery.refetch()}
@@ -226,7 +240,7 @@ export function AppShell() {
             >
               <IconRefresh size={13} />
             </button>
-            <Link to="/jobs" style={{ color: 'inherit', textDecoration: 'none' }}>
+            <Link to="/jobs" className="agent-rail-link">
               全部
             </Link>
           </span>
@@ -237,7 +251,7 @@ export function AppShell() {
             <p className="agent-rail-empty">
               {jobsQuery.isLoading
                 ? '正在载入任务…'
-                : '还没有任务。点上面的「新建分析」上传一份课堂素材。'}
+                : '还没有任务。点上面的「对话式工作台」或「表单式新建」开始。'}
             </p>
           ) : (
             jobs.slice(0, 20).map(job => (
@@ -245,20 +259,27 @@ export function AppShell() {
                 key={job.id}
                 className={job.id === activeJobId ? 'agent-job is-active' : 'agent-job'}
                 onClick={() => navigate(workspacePath(job.id, 'run'))}
-                title={job.title}
+                title={`${job.title}（${statusText[job.status]}）`}
+                aria-current={job.id === activeJobId ? 'page' : undefined}
               >
                 <span className={`agent-job-dot tone-${statusTone[job.status]}`} />
                 <span className="agent-job-text">
-                  <b>{job.title || shortId(job.id)}</b>
+                  <b>{job.title}</b>
                   <small>
-                    {statusText[job.status]} · {relativeTime(job.createdAt)}
+                    {statusText[job.status]} · {modeText[job.mode]} · {relativeTime(job.createdAt)}
                   </small>
                 </span>
-                <IconChevronRight size={13} />
+                <IconChevronRight size={13} className="agent-job-caret" />
               </button>
             ))
           )}
         </div>
+
+        {/* 列表在滚动区里会被裁在边界上；给一条固定的出口，用户知道「还有更多」。 */}
+        <Link to="/jobs" className="agent-rail-more">
+          查看全部任务
+          <IconChevronRight size={13} />
+        </Link>
 
         <div className="agent-rail-foot">
           {toolItems.map(item => {
@@ -276,20 +297,23 @@ export function AppShell() {
             )
           })}
 
-          <div style={{ display: 'flex', gap: 6, padding: '8px 10px 0' }}>
-            <button
-              className="agent-icon-button"
-              aria-label={isDark ? '切换到浅色主题' : '切换到深色主题'}
-              onClick={toggleTheme}
-            >
-              {isDark ? <IconSun size={16} /> : <IconMoon size={16} />}
-            </button>
-          </div>
+          {/* 主题切换放进工具区并给出文字标签：之前它是一枚孤立的方形图标按钮，
+              既不知道是什么、也不知道会作用到哪。 */}
+          <button
+            type="button"
+            className="agent-tool agent-tool--button"
+            onClick={toggleTheme}
+            aria-pressed={isDark}
+          >
+            {isDark ? <IconSun size={16} /> : <IconMoon size={16} />}
+            {isDark ? '浅色模式' : '深色模式'}
+          </button>
 
-          <div style={{ position: 'relative' }}>
+          <div className="agent-account-wrap">
             <button
               className={accountOpen ? 'agent-account is-open' : 'agent-account'}
               aria-expanded={accountOpen}
+              aria-haspopup="menu"
               // 这一行原本长得像普通页脚，没人知道它能点。提示词 + 箭头一起用，
               // 让「换工作空间 / 退出登录」在这里是可发现的。
               title="账号与工作空间：切换、新建或退出登录"

@@ -123,6 +123,10 @@ def test_request_duration_middleware_logs_path_and_latency(caplog):
         with caplog.at_level(logging.INFO, logger="apps.api.main"):
             with TestClient(app) as client:
                 assert client.get("/health/live").status_code in (200, 404)
+        # 显式释放连接再离开临时目录。Windows 上只要还有一个池化连接开着，
+        # TemporaryDirectory 清理就会报 WinError 32——表现为「测试失败」，
+        # 实际是测试自己没还资源。断言一条都没改。
+        engine.dispose()
 
     messages = [record.getMessage() for record in caplog.records]
     matched = [m for m in messages if "->" in m and "ms)" in m]

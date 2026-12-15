@@ -32,15 +32,33 @@ def weighted_score(
     return round(max(0.0, min(100.0, score)), 1)
 
 
+#: The only keys a target rule may carry.  ``packages/contracts/rubric.py`` spells them
+#: ``minimum`` / ``maximum``; reading ``min`` / ``max`` here silently disabled every range
+#: check, so an unknown key now raises instead of yielding an empty missed list.
+_TARGET_KEYS = ("minimum", "maximum")
+
+
 def missed_targets(metrics: Mapping[str, float | None], targets: Mapping[str, Any]) -> list[str]:
     """Return target keys whose observed values fall outside an explicit range."""
     missed = []
     for metric, rule in targets.items():
+        if not isinstance(rule, Mapping):
+            raise ValueError(f"target rule for {metric} must be a mapping")
+        unknown = set(rule) - set(_TARGET_KEYS)
+        if unknown:
+            raise ValueError(
+                f"target rule for {metric} has unsupported keys {sorted(unknown)}; "
+                f"allowed keys are {list(_TARGET_KEYS)}"
+            )
         value = metrics.get(metric)
+        # An unknown metric cannot be compared, so it is neither met nor missed.  Treating
+        # it as a miss would invent a judgement from missing evidence.
         if value is None:
             continue
-        below_minimum = "min" in rule and value < float(rule["min"])
-        above_maximum = "max" in rule and value > float(rule["max"])
+        minimum = rule.get("minimum")
+        maximum = rule.get("maximum")
+        below_minimum = minimum is not None and value < float(minimum)
+        above_maximum = maximum is not None and value > float(maximum)
         if below_minimum or above_maximum:
             missed.append(metric)
     return missed

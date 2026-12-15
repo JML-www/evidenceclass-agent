@@ -243,7 +243,7 @@ export function ReviewPage() {
             </div>
 
             <small className="audit-note">
-              {decisionState || '提交后将写入审计日志，并恢复等待中的 Agent 节点。'}
+              {decisionState || '提交后将写入审计日志，并恢复等待中的智能体节点。'}
             </small>
           </section>
         </div>

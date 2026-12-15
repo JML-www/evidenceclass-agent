@@ -11,6 +11,24 @@ import {
   IconRefresh,
 } from './icons'
 
+/**
+ * 品牌标记。
+ *
+ * 登录页曾用深色方块、侧栏用蓝色圆角方块，同一个产品出现两种标识。
+ * 尺寸可变，但形状、配色、字重只在这里定义一次。
+ */
+export function BrandMark({ size = 30 }: { size?: number }) {
+  return (
+    <span
+      className="brand-mark"
+      style={{ width: size, height: size, fontSize: Math.round(size * 0.5) }}
+      aria-hidden="true"
+    >
+      灵
+    </span>
+  )
+}
+
 export function PageHeader({
   eyebrow,
   title,
@@ -153,17 +171,29 @@ export function LoadingState({ label }: { label: string }) {
   )
 }
 
-export function ErrorState({ onRetry }: { onRetry: () => void }) {
+export function ErrorState({
+  onRetry,
+  message,
+  hint,
+}: {
+  onRetry?: () => void
+  message?: string
+  hint?: string
+}) {
   return (
     <div className="state-box error-state" role="alert">
       <span className="state-icon">
         <IconAlert size={20} />
       </span>
-      <p>暂时无法加载数据</p>
-      <button className="secondary-button" onClick={onRetry}>
-        <IconRefresh size={15} />
-        重试
-      </button>
+      <b>{message ?? '暂时无法加载数据'}</b>
+      {/* 原因比「失败了」有用：素材被清理、结构不一致、服务没起来，处置方式不同。 */}
+      {hint && <p className="state-hint">{hint}</p>}
+      {onRetry && (
+        <button className="secondary-button" onClick={onRetry}>
+          <IconRefresh size={15} />
+          重试
+        </button>
+      )}
     </div>
   )
 }
@@ -191,8 +221,11 @@ export function EmptyState({
 }
 
 export function StepRow({ step }: { step: AgentStep }) {
+  // 节点名只在「标签与节点名不同」时作为技术标识显示，且弱化处理。
+  // 之前两者都是同一个英文字段，界面上就是 `inspect_assets inspect_assets`。
+  const showNodeName = Boolean(step.name) && step.name !== step.label
   return (
-    <div className="step-row">
+    <div className={`step-row step-row--${step.status}`}>
       <div className={`step-icon step-${step.status}`}>
         {step.status === 'completed' ? (
           <IconCheck size={13} />
@@ -205,11 +238,22 @@ export function StepRow({ step }: { step: AgentStep }) {
         )}
       </div>
       <div className="step-content">
-        <div>
+        <div className="step-title">
+          {/* 角色徽标紧贴节点名：一眼看出这一步是观测者看出来的，还是计算者算的。 */}
+          {step.roleLabel && (
+            <span className={`role-chip role-${step.role ?? 'gate'}`}>{step.roleLabel}</span>
+          )}
           <b>{step.label}</b>
-          <span className="step-name">{step.name}</span>
+          {showNodeName && <span className="step-name">{step.name}</span>}
         </div>
-        <p>{step.summary}</p>
+        {step.summary && <p>{step.summary}</p>}
+        {/* 哈希是核对用的，不是给人读的：折起来，需要时再展开。 */}
+        {step.outputHash && (
+          <details className="step-detail">
+            <summary>执行记录</summary>
+            <code className="mono">{step.outputHash}</code>
+          </details>
+        )}
       </div>
       <div className="step-meta">
         {step.duration && <span>{step.duration}</span>}

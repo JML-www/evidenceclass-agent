@@ -49,6 +49,7 @@ CATEGORY_BUDGET = "BUDGET"
 CATEGORY_PERMISSION = "PERMISSION"
 CATEGORY_RETRIEVAL = "RETRIEVAL"
 CATEGORY_INTERNAL = "INTERNAL"
+CATEGORY_STORAGE = "STORAGE"
 
 #: 界面可渲染的处置动作。后端给出，前端不再自行猜测。
 ACTION_RETRY = "RETRY"
@@ -203,6 +204,17 @@ _FAILURE_SPECS: dict[str, FailureSpec] = {
         DEGRADE,
         ACTION_FIX_INPUT,
         "本次运行超出预设的步数或时长预算。请缩小任务范围后重试。",
+    ),
+    # —— 本机存储 ——
+    # 磁盘写不进去（目录不存在、权限不足、Windows 260 字符路径上限）曾经被并到
+    # 「队列不可达」里，用户会去查队列服务，而问题其实在本机路径上。
+    "STORAGE_IO_ERROR": _spec(
+        "STORAGE_IO_ERROR",
+        CATEGORY_STORAGE,
+        True,
+        RETRY,
+        ACTION_RESTART_TO_HEAL,
+        "本机存储读写失败：请检查磁盘剩余空间、对象目录权限，以及路径长度（Windows 上限 260 字符）。修复后重新运行即可。",
     ),
     # —— 队列与依赖 ——
     "BROKER_UNAVAILABLE": _spec(
@@ -518,9 +530,17 @@ def classify_infrastructure_error(exc: BaseException) -> ReliabilityVerdict:
     if matched is not None:
         return _verdict(matched, reason=f"domain exception {name}")
 
-    if isinstance(exc, (ConnectionError, OSError)):
+    # 连接失败才是「依赖不可达」；其余 OSError（文件不存在、权限、路径过长）
+    # 是本机存储问题，处置方式完全不同。
+    if isinstance(exc, ConnectionError):
         return _verdict(
             "BROKER_UNAVAILABLE", reason="broker or network dependency is unreachable"
+        )
+
+    if isinstance(exc, OSError):
+        return _verdict(
+            "STORAGE_IO_ERROR",
+            reason=f"local storage operation failed: {type(exc).__name__}",
         )
 
     return _verdict(

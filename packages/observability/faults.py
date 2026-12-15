@@ -81,6 +81,13 @@ class FaultOutcome:
         return asdict(self)
 
 
+def _fixture_payload() -> dict:
+    """一张能算出证据的确定性负载，供需要「运行真的跑起来」的故障场景使用。"""
+
+    path = Path(__file__).resolve().parents[2] / "fixtures" / "structured" / "video-demo.json"
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
 def _descriptor() -> CallDescriptor:
     return CallDescriptor(
         provider="fake",
@@ -270,7 +277,12 @@ def _agent_state(run_id: UUID) -> AgentState:
 def fault_worker_mid_exit() -> FaultOutcome:
     graph = AgentGraph()
     state = _agent_state(uuid4())
-    context = {"has_audio": True}
+    # 图现在没有输入就失败，故障场景也要带负载，否则「恢复」测的是错误路径。
+    context = {
+        "has_audio": True,
+        "workspace_id": "fault-injection",
+        "structured_payload": _fixture_payload(),
+    }
     interrupted = False
     try:
         graph.run(state, context=context, crash_after="observe_media")

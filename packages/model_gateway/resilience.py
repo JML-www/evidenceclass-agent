@@ -23,6 +23,16 @@ from .errors import (
 
 @dataclass(frozen=True)
 class BudgetLimits:
+    """Hard ceilings for one job.
+
+    ``max_cost_usd`` accepts a negative value to mean "monetary budget disabled".  That mode
+    exists because a provider's per-token price is not always known to us: refusing to run at
+    all would make every cloud model unusable, while silently booking a cost of 0 would make a
+    paid run look free.  With the cost ceiling disabled the tracker still enforces call,
+    token and wall-time ceilings, and ``BudgetSnapshot.cost_usd`` stays ``None`` so no report
+    can claim a figure we never measured.
+    """
+
     max_model_calls: int
     max_total_tokens: int
     max_cost_usd: float
@@ -32,10 +42,13 @@ class BudgetLimits:
         if (
             self.max_model_calls <= 0
             or self.max_total_tokens <= 0
-            or self.max_cost_usd < 0
             or self.max_wall_seconds <= 0
         ):
-            raise ValueError("budget limits must be positive, except cost may be zero")
+            raise ValueError("budget limits must be positive")
+
+    @property
+    def cost_budget_enabled(self) -> bool:
+        return self.max_cost_usd >= 0
 
 
 @dataclass(frozen=True)
@@ -54,7 +67,9 @@ class CallEstimate:
 class BudgetSnapshot:
     calls: int
     total_tokens: int
-    cost_usd: float
+    #: ``None`` when the cost ceiling was disabled, i.e. the run completed but the monetary
+    #: spend is unknown.  Reporting ``0.0`` here would be indistinguishable from a free run.
+    cost_usd: float | None
     elapsed_seconds: float
 
 
@@ -70,7 +85,9 @@ class JobModelBudget:
         self._started = clock()
         self._calls = 0
         self._tokens = 0
-        self._cost = 0.0
+        # ``None`` means "spend unknown", which is the only honest value when the provider's
+        # price is not configured.  It is not the same as "spend zero".
+        self._cost: float | None = 0.0 if limits.cost_budget_enabled else None
 
     def begin_call(self, estimate: CallEstimate) -> None:
         self._check_wall_time()
@@ -78,21 +95,28 @@ class JobModelBudget:
             raise ModelBudgetExceededError("maximum model-call count reached")
         if self._tokens + estimate.max_total_tokens > self.limits.max_total_tokens:
             raise ModelBudgetExceededError("maximum token reservation would be exceeded")
-        if estimate.max_cost_usd is None:
-            raise UnknownCostError("hard cost budget requires a configured call-cost ceiling")
-        if self._cost + estimate.max_cost_usd > self.limits.max_cost_usd:
-            raise ModelBudgetExceededError("maximum cost reservation would be exceeded")
+        if self.limits.cost_budget_enabled:
+            if estimate.max_cost_usd is None:
+                raise UnknownCostError(
+                    "a cost ceiling is configured but the call cost could not be estimated; "
+                    "configure the model price, or disable the cost ceiling to run without it"
+                )
+            if float(self._cost) + estimate.max_cost_usd > self.limits.max_cost_usd:
+                raise ModelBudgetExceededError("maximum cost reservation would be exceeded")
         self._calls += 1
 
     def settle_call(self, usage: ModelUsage, estimate: CallEstimate) -> None:
         if usage.total_tokens > estimate.max_total_tokens:
             raise ModelBudgetExceededError("provider exceeded the reserved token ceiling")
-        if usage.cost_usd is None:
-            raise UnknownCostError("provider usage did not include cost")
-        if estimate.max_cost_usd is None or usage.cost_usd > estimate.max_cost_usd:
-            raise ModelBudgetExceededError("provider exceeded the reserved cost ceiling")
+        if self.limits.cost_budget_enabled:
+            if usage.cost_usd is None:
+                raise UnknownCostError(
+                    "a cost ceiling is configured but the provider reported no cost"
+                )
+            if estimate.max_cost_usd is None or usage.cost_usd > estimate.max_cost_usd:
+                raise ModelBudgetExceededError("provider exceeded the reserved cost ceiling")
+            self._cost = round(float(self._cost) + usage.cost_usd, 10)
         self._tokens += usage.total_tokens
-        self._cost = round(self._cost + usage.cost_usd, 10)
         self._check_wall_time()
 
     def snapshot(self) -> BudgetSnapshot:

@@ -198,3 +198,28 @@ def test_wrong_reset_code_is_rejected(client):
         json={"email": "wrong@example.test", "code": "000000", "new_password": "whatever12"},
     )
     assert response.status_code == 400
+
+
+def test_login_is_throttled_after_repeated_failures(client):
+    """????????????????????"""
+
+    _register(client, "throttle@example.test")
+    for _ in range(5):
+        response = client.post(
+            "/api/v1/auth/login",
+            json={"email": "throttle@example.test", "password": "wrong-password"},
+        )
+        assert response.status_code == 401
+
+    blocked = client.post(
+        "/api/v1/auth/login",
+        json={"email": "throttle@example.test", "password": "wrong-password"},
+    )
+    assert blocked.status_code == 429
+
+    # ????????????????????????
+    correct = client.post(
+        "/api/v1/auth/login",
+        json={"email": "throttle@example.test", "password": "password123"},
+    )
+    assert correct.status_code == 429

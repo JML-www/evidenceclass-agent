@@ -11,11 +11,17 @@ from pathlib import Path
 class AppSettings:
     database_url: str
     auth_secret: str
+    #: 登录令牌有效期（秒）。没有过期时间的令牌一旦泄漏就永久有效。
+    auth_token_ttl_seconds: int = 43200
+    #: 同一邮箱在窗口期内的最大登录失败次数，超过即暂时拒绝登录。
+    login_max_failures: int = 5
+    login_failure_window_seconds: int = 900
     worker_mode: str = "inline"
     create_schema: bool = True
     sse_max_seconds: int = 30
     sse_heartbeat_seconds: int = 15
     object_store_backend: str = "memory"
+    object_store_dir: str = "storage/objects"
     minio_endpoint: str = "127.0.0.1:9000"
     minio_access_key: str = "evidenceclass"
     minio_secret_key: str = "evidenceclass-secret"
@@ -77,6 +83,15 @@ class AppSettings:
                 "DATABASE_URL", f"sqlite:///{(storage / 'evidenceclass-api.db').as_posix()}"
             ),
             auth_secret=os.getenv("EVIDENCECLASS_AUTH_SECRET", "development-only-change-me"),
+            auth_token_ttl_seconds=max(
+                60, int(os.getenv("EVIDENCECLASS_AUTH_TOKEN_TTL_SECONDS", "43200"))
+            ),
+            login_max_failures=max(
+                1, int(os.getenv("EVIDENCECLASS_LOGIN_MAX_FAILURES", "5"))
+            ),
+            login_failure_window_seconds=max(
+                60, int(os.getenv("EVIDENCECLASS_LOGIN_FAILURE_WINDOW_SECONDS", "900"))
+            ),
             worker_mode=os.getenv("EVIDENCECLASS_WORKER_MODE", "inline").lower(),
             create_schema=os.getenv("EVIDENCECLASS_CREATE_SCHEMA", "1") == "1",
             sse_max_seconds=max(1, int(os.getenv("EVIDENCECLASS_SSE_MAX_SECONDS", "30"))),
@@ -84,6 +99,9 @@ class AppSettings:
                 1, int(os.getenv("EVIDENCECLASS_SSE_HEARTBEAT_SECONDS", "15"))
             ),
             object_store_backend=os.getenv("EVIDENCECLASS_OBJECT_STORE", "memory").lower(),
+            object_store_dir=os.getenv(
+                "EVIDENCECLASS_OBJECT_STORE_DIR", str(storage / "objects")
+            ),
             minio_endpoint=os.getenv("MINIO_ENDPOINT", "127.0.0.1:9000"),
             minio_access_key=os.getenv("MINIO_ACCESS_KEY", "evidenceclass"),
             minio_secret_key=os.getenv("MINIO_SECRET_KEY", "evidenceclass-secret"),

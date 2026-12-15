@@ -1,5 +1,5 @@
 import React from 'react'
-import { useLocation, useNavigate } from 'react-router-dom'
+import { useLocation, useNavigate, useParams } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import {
   fetchAssetBlobUrl,
@@ -27,8 +27,11 @@ export function EvidencePage() {
   const navigate = useNavigate()
   const location = useLocation()
   const jobsQuery = useQuery({ queryKey: ['jobs'], queryFn: listJobs })
+  // 路由里的 id 优先：直接打开 /t/<id>/evidence 时地址栏没有 job_id 查询参数，
+  // 只看查询参数会静默退回到「最近一个任务」，于是这一页显示的是别的任务的证据。
+  const params = useParams<{ jobId?: string }>()
   const jobId =
-    new URLSearchParams(location.search).get('job_id') ?? jobsQuery.data?.[0]?.id
+    params.jobId ?? new URLSearchParams(location.search).get('job_id') ?? jobsQuery.data?.[0]?.id
 
   const evidenceQuery = useQuery({
     queryKey: ['evidence', jobId],
@@ -70,6 +73,10 @@ export function EvidencePage() {
   const assetId = sourceAsset ? String(sourceAsset.asset_id ?? sourceAsset.id ?? '') : ''
   const assetMime = String(sourceAsset?.mime ?? '')
   const isVideo = assetMime.startsWith('video/')
+  const isImage = assetMime.startsWith('image/')
+  // 结构化任务（上传的是一份 JSON 负载）没有画面可截：向帧接口要图只会拿到 422，
+  // 界面再显示「取不到画面」就成了自找的错误。
+  const hasPicture = Boolean(assetMime) && (isVideo || isImage)
 
   const [assetUrl, setAssetUrl] = React.useState<string | null>(null)
   React.useEffect(() => {
@@ -98,7 +105,7 @@ export function EvidencePage() {
   const [frameState, setFrameState] = React.useState<'idle' | 'loading' | 'missing'>('idle')
   React.useEffect(() => {
     const atSeconds = current?.timestampSec
-    if (!jobId || atSeconds == null || (isVideo && assetUrl)) {
+    if (!jobId || atSeconds == null || !hasPicture || (isVideo && assetUrl)) {
       setFrameUrl(null)
       setFrameState('idle')
       return
@@ -119,7 +126,7 @@ export function EvidencePage() {
       cancelled = true
       if (objectUrl) URL.revokeObjectURL(objectUrl)
     }
-  }, [jobId, current?.id, current?.timestampSec, isVideo, assetUrl])
+  }, [jobId, current?.id, current?.timestampSec, isVideo, hasPicture, assetUrl])
 
   // 播放器：证据切换时把进度条定位到这一刻。
   const videoRef = React.useRef<HTMLVideoElement | null>(null)
@@ -333,17 +340,31 @@ export function EvidencePage() {
                   <div className="ev-media-empty">
                     <IconImage size={26} />
                     <span>
-                      {current.time
-                        ? frameState === 'loading'
-                          ? '正在调取画面…'
-                          : '暂时取不到这一时刻的画面'
-                        : '这条是整段素材的全局观察'}
+                      {!hasPicture && assetMime
+                        ? '结构化输入没有画面'
+                        : current.time
+                          ? frameState === 'loading'
+                            ? '正在调取画面…'
+                            : '这一时刻的画面取不到'
+                          : '这条是整段素材的全局观察'}
                     </span>
                     <small>
-                      {current.time
-                        ? '源素材可能已被清理，或该时间点超出素材长度。'
+                      {!hasPicture && assetMime
+                        ? '这次分析用的是结构化数据（例如指标 JSON），没有对应的视频帧或图片可定位；证据本身仍可逐条核对。'
+                        : current.time
+                        ? sourceAsset
+                          ? '来源素材可能已被清理，或该时间点超出素材时长。重新运行任务可以重建证据与画面。'
+                          : '该任务的来源素材已不在存储中（可能是本地对象目录被清理）。重新运行任务可重建证据。'
                         : '全局观察描述的是整段素材的总体情况，没有对应的单一时刻，因此不提供定位。'}
                     </small>
+                    {current.time && hasPicture && (
+                      <button
+                        className="text-button"
+                        onClick={() => navigate(`/t/${jobId}/run?job_id=${jobId}`)}
+                      >
+                        去运行轨迹重新运行
+                      </button>
+                    )}
                   </div>
                 </div>
               )}

@@ -27,11 +27,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from apps.api.main import blocked_answer, verify_answer
+from apps.api.main import verify_answer
 from packages.agent_runtime.verifier import ClaimVerifier
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_DATASET = ROOT / "evals" / "datasets" / "verifier-pollution.v1.jsonl"
+DEFAULT_DATASET = ROOT / "evals" / "datasets" / "verifier-pollution.v2.jsonl"
 DEFAULT_OUTPUT = ROOT / "evals" / "reports"
 
 
@@ -78,6 +78,9 @@ class Case:
     #: When set, give every evidence row this literal timestamp instead of a
     #: distinct one per row.
     uniform_timestamp_ms: int | None = None
+    #: handcrafted 或 generated。生成用例在构造时已按「必须由目标检查拦下」
+    #: 筛过，所以它们的拦截率是同义反复——报告必须分开统计，否则等于自证。
+    origin: str = "handcrafted"
 
 
 @dataclass
@@ -123,6 +126,7 @@ def load_cases(path: Path) -> list[Case]:
                 ),
                 evidence_timestamps_ms=dict(raw.get("evidence_timestamps_ms", {})),
                 uniform_timestamp_ms=raw.get("uniform_timestamp_ms"),
+                origin=str(raw.get("origin", "handcrafted")),
             )
         )
     return cases
@@ -229,7 +233,29 @@ def summarize(outcomes: list[Outcome]) -> dict[str, Any]:
     clean = [o for o in outcomes if o.case.expect == "publish"]
     false_kills = [o for o in clean if not o.published]
 
+    by_origin: dict[str, Any] = {}
+    for origin in sorted({o.case.origin for o in outcomes}):
+        items = [o for o in outcomes if o.case.origin == origin]
+        faults = [o for o in items if o.case.expect == "block"]
+        cleans = [o for o in items if o.case.expect == "publish"]
+        by_origin[origin] = {
+            "cases": len(items),
+            "fault_cases": len(faults),
+            "clean_cases": len(cleans),
+            "interception_rate": round(
+                len([o for o in faults if not o.published]) / len(faults), 4
+            )
+            if faults
+            else 0.0,
+            "false_kill_rate": round(
+                len([o for o in cleans if not o.published]) / len(cleans), 4
+            )
+            if cleans
+            else 0.0,
+        }
+
     return {
+        "by_origin": by_origin,
         "total_cases": len(outcomes),
         "fault_cases": len(fault_codes),
         "clean_cases": len(clean),
@@ -301,10 +327,29 @@ def _markdown(summary: dict[str, Any], ablation: dict[str, Any]) -> str:
         "",
         "## 一、总体指标",
         "",
-        f"- 用例总数：{summary['total_cases']}（含缺陷 {summary['fault_cases']} 条 / 干净 {summary['clean_cases']} 条）",
+        (
+            f"- 用例总数：{summary['total_cases']}（含缺陷 {summary['fault_cases']} 条 "
+            f"/ 干净 {summary['clean_cases']} 条）"
+        ),
         f"- **拦截率**：{summary['interception_rate']:.2%}",
         f"- **误杀率**：{summary['false_kill_rate']:.2%}",
         "",
+        "### 按用例来源拆分（重要）",
+        '',
+        "生成用例在构造时就要求「必须由目标检查拦下」，因此它们的拦截率是**同义反复**，",
+        "不能当作泛化能力的证据；它们的作用是逐类覆盖与消融。手写用例没有这层筛选。",
+        '',
+        "| 来源 | 用例数 | 缺陷 | 干净 | 拦截率 | 误杀率 |",
+        "| --- | --- | --- | --- | --- | --- |",
+    ]
+    for origin, stats in summary.get("by_origin", {}).items():
+        lines.append(
+            f"| {origin} | {stats['cases']} | {stats['fault_cases']} | "
+            f"{stats['clean_cases']} | {stats['interception_rate']:.2%} | "
+            f"{stats['false_kill_rate']:.2%} |"
+        )
+    lines += [
+        '',
         "## 二、逐类拦截情况",
         "",
         "| 缺陷类型 | 用例数 | 拦截数 | 拦截率 | 期望 |",

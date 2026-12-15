@@ -110,6 +110,38 @@ class WorkspacePolicyResponse(StrictSchema):
     deployment_egress_policy: str = "local_only"
 
 
+class ModelEndpointView(StrictSchema):
+    """一条自建端点的公开视图。
+
+    刻意**没有 api_key 字段**。界面只需要知道「填过没有」；回传明文密钥等于
+    把它复制到浏览器内存、开发者工具和任何中间代理的日志里，而这条信息的
+    全部用途只是渲染一个「已配置」标记。
+    """
+
+    id: str
+    label: str
+    base_url: str
+    text_model: str | None = None
+    vision_model: str | None = None
+    has_api_key: bool = False
+
+
+class ModelEndpointRequest(StrictSchema):
+    """新建或更新自建端点。
+
+    ``base_url`` 只接受 http/https：这是一个「服务端会主动向它发请求」的地址，
+    允许 ``file://`` 之类等于开了一个读本地文件的入口。
+    ``text_model`` 与 ``vision_model`` 至少填一个——两个都空表示这条端点
+    提供不了任何能力，保存它只会让下拉框多两条选不动的项。
+    """
+
+    label: str = Field(min_length=1, max_length=64)
+    base_url: str = Field(min_length=8, max_length=512, pattern=r"^https?://")
+    api_key: str = Field(default="", max_length=512)
+    text_model: str | None = Field(default=None, max_length=128)
+    vision_model: str | None = Field(default=None, max_length=128)
+
+
 class ModelOption(StrictSchema):
     """目录里的一个可选模型，供界面渲染下拉框。
 
@@ -131,6 +163,9 @@ class ModelOption(StrictSchema):
     superseded_by: str | None = None
     billing_hint: str = ""
     requires_api_key: bool = True
+    #: 非空表示这条来自工作区的自建端点。界面据此把「平台内置」与
+    #: 「我填的那个地址」分开显示。
+    endpoint_id: str | None = None
 
 
 class ModelCatalogResponse(StrictSchema):
@@ -157,6 +192,8 @@ class ModelCatalogResponse(StrictSchema):
     funasr_base_url: str = ""
     #: 数据出境策略；选云端模型时必须足够宽松，否则调用会被拦下。
     egress_policy: str
+    #: 该工作区已保存的自建端点（**不含密钥明文**）。
+    endpoints: list[ModelEndpointView] = Field(default_factory=list)
 
 
 class ModelSelectionRequest(StrictSchema):
@@ -213,6 +250,9 @@ class JobResponse(StrictSchema):
     failed_stage: str | None = None
     #: 当前是第几次尝试（1 起算）。大于 1 说明发生了自动重试。
     attempt: int = 1
+    #: 该任务已落库的证据条数。列表页据此显示「证据」列；
+    #: 不返回时前端只能写死 0，那一列会永远显示「—」。
+    evidence_count: int | None = None
 
 
 class StartResponse(StrictSchema):

@@ -6,11 +6,14 @@ from .catalog import (
     GLM_PROVIDER,
     LOCAL_QWEN_PROVIDER,
     OFFLINE_PROVIDER,
+    OPENAI_COMPATIBLE_LOOPBACK_PROVIDER,
+    OPENAI_COMPATIBLE_PROVIDER,
     TEXT,
     VISION,
     Capability,
     ModelSpec,
     catalog,
+    custom_specs,
     default_for,
     is_free,
     public_view,
@@ -58,6 +61,7 @@ from .interfaces import (
     VisionModel,
 )
 from .local_qwen import LocalQwen35Adapter
+from .openai_compatible import OpenAICompatibleAdapter, TokenPricing
 from .rapidocr import RapidOcrAdapter
 
 __all__ = [

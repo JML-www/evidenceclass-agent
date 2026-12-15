@@ -88,6 +88,25 @@ def _provider_detail(exc: Any) -> str:
     return str(text)[:300]
 
 
+def _unwrap_single_object_root(parsed: Any) -> Any:
+    """Unwrap a ``[ {...} ]`` response root into ``{...}``.
+
+    Observed provider behaviour, not a guess: ``glm-4v-flash`` answers a
+    structured request with a one-element JSON array whose single item is exactly
+    the object that was requested.  Rejecting it as "root must be an object"
+    failed a call whose payload was in fact correct in every field.
+
+    The unwrap is deliberately narrow — only a list of exactly one dict.  A list
+    of several items means the model genuinely returned several answers, and
+    silently taking the first would hide that.  Anything else is returned
+    unchanged so the caller's own validation still rejects it.
+    """
+
+    if isinstance(parsed, list) and len(parsed) == 1 and isinstance(parsed[0], dict):
+        return parsed[0]
+    return parsed
+
+
 def _strict_provider_schema(value: Any) -> Any:
     """Convert validation-rich Pydantic JSON Schema to the provider's strict subset."""
 
@@ -367,6 +386,7 @@ class OpenAICompatibleAdapter:
                 "provider response was not valid JSON",
                 raw_response_ref=raw_response_ref,
             ) from exc
+        parsed = _unwrap_single_object_root(parsed)
         if not isinstance(parsed, dict):
             raise SchemaParseError(
                 "provider response JSON root must be an object",

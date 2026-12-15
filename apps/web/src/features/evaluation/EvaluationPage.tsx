@@ -1,31 +1,16 @@
 import React from 'react'
-import { InfoBlock, PageHeader } from '../../components'
+import { useQuery } from '@tanstack/react-query'
+import { getEvaluationSummary, isMockApi } from '../../api/client'
+import { ErrorState, InfoBlock, KeyValue, LoadingState, PageHeader } from '../../components'
 import { IconEvaluation, IconInfo } from '../../components/icons'
 
-// 数据集定义来自 evals/datasets/manifest.v1.json（参考内容，非评测指标）。
-const DATASETS = [
-  {
-    key: 'perception',
-    name: '感知',
-    enName: 'perception',
-    records: 52,
-    description: '课堂视觉与音频可观测信号：注意力、互动、身体朝向等可直接标注的事实。',
-  },
-  {
-    key: 'retrieval',
-    name: '检索',
-    enName: 'retrieval',
-    records: 40,
-    description: '证据召回与引用准确性：给定观察能否回到正确的原始帧 / ASR 片段。',
-  },
-  {
-    key: 'agent',
-    name: 'Agent',
-    enName: 'agent',
-    records: 50,
-    description: '端到端任务执行与决策：规划、工具调用、复核建议的合理性。',
-  },
-] as const
+/**
+ * 评测口径说明。
+ *
+ * 这一页曾经把数据集条数写死在组件里（感知 52），而清单文件写的是 142——
+ * 界面上的数字与它自己声称的来源对不上。现在所有数字来自
+ * `/api/v1/evaluation/summary`，并逐项给出「清单声明 / 文件实际 / 是否一致」。
+ */
 
 const METRIC_DEFINITIONS = [
   { name: '证据可追溯率', description: '结论能关联到一个具体 Evidence ID 的比例。' },
@@ -34,53 +19,166 @@ const METRIC_DEFINITIONS = [
   { name: '复核一致性', description: '人工复核与模型建议一致的案例比例。' },
 ]
 
+function formatTime(value?: string | null): string {
+  if (!value) return '—'
+  const parsed = Date.parse(value)
+  if (Number.isNaN(parsed)) return value
+  const date = new Date(parsed)
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
+}
+
 export function EvaluationPage() {
+  const summaryQuery = useQuery({
+    queryKey: ['evaluationSummary'],
+    queryFn: getEvaluationSummary,
+    enabled: !isMockApi,
+    staleTime: 60_000,
+  })
+  const summary = summaryQuery.data
+  const datasets = summary?.datasets ?? []
+  const manifest = summary?.manifest
+
   return (
     <div className="page">
       <PageHeader
         eyebrow="评测"
         title="评测中心"
-        description="基于可观测标签的离线评测数据集与评测口径说明。"
+        description="离线评测数据集、逐项核对与评测口径。所有数字来自数据集清单与文件本身，不在界面里写死。"
       />
 
-      <div className="metric-grid">
-        {DATASETS.map(dataset => (
-          <div className="metric-card tone-purple" key={dataset.key}>
-            <span className="metric-icon">
-              <IconEvaluation size={17} />
-            </span>
-            <div>
-              <span>
-                {dataset.name} · {dataset.enName}
-              </span>
-              <strong>{dataset.records}</strong>
-              <small>条样本</small>
-            </div>
+      {isMockApi ? (
+        <section className="panel">
+          <EmptyHint text="当前是离线示例模式，不连接后端，因此读不到数据集清单。" />
+        </section>
+      ) : summaryQuery.isLoading ? (
+        <section className="panel">
+          <LoadingState label="正在读取数据集清单…" />
+        </section>
+      ) : summaryQuery.isError ? (
+        <section className="panel">
+          <ErrorState message="读取评测清单失败" onRetry={() => summaryQuery.refetch()} />
+        </section>
+      ) : !summary?.available ? (
+        <section className="panel">
+          <EmptyHint text={summary?.reason ?? '找不到数据集清单，无法展示评测数据。'} />
+        </section>
+      ) : (
+        <>
+          <div className="metric-grid">
+            {datasets.map(dataset => (
+              <div
+                className={`metric-card ${dataset.verified ? 'tone-green' : 'tone-danger'}`}
+                key={dataset.name}
+              >
+                <span className="metric-icon">
+                  <IconEvaluation size={17} />
+                </span>
+                <div>
+                  <span>{dataset.name}</span>
+                  {/* 显示文件实际条数，而不是清单里抄来的数字。 */}
+                  <strong>{dataset.actual_records}</strong>
+                  <small>
+                    条样本 · 清单声明 {dataset.declared_records}
+                    {dataset.verified ? ' ✓' : ' ✗'}
+                  </small>
+                </div>
+              </div>
+            ))}
           </div>
-        ))}
-      </div>
 
-      <section className="panel eval-section">
-        <div className="panel-toolbar">
-          <h2>数据集</h2>
-          <span className="muted">合成数据 · 已授权 · 不含隐私资产</span>
-        </div>
-        {DATASETS.map(dataset => (
-          <div className="eval-dataset" key={dataset.key}>
-            <div className="eval-dataset-head">
-              <b>
-                {dataset.name}（{dataset.enName}）
-              </b>
-              <span className="tag">{dataset.records} 条</span>
+          <section className="panel eval-section">
+            <div className="panel-toolbar">
+              <h2>数据集核对</h2>
+              <span className={summary.all_verified ? 'count-chip' : 'count-chip is-warn'}>
+                {summary.all_verified ? '清单与文件一致' : '存在不一致，需修正清单'}
+              </span>
             </div>
-            <p>{dataset.description}</p>
-          </div>
-        ))}
-        <div className="eval-meta">
-          切分：训练 70% / 测试 30% · 标签 schema：observable-classroom-labels.v1 ·
-          评测器：stage-11-evaluators.v1 · 生成于 2026-09-09
-        </div>
-      </section>
+
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>数据集</th>
+                    <th className="numeric">清单声明</th>
+                    <th className="numeric">文件实际</th>
+                    <th>校验</th>
+                    <th>sha256</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {datasets.map(dataset => (
+                    <tr key={dataset.name}>
+                      <td>
+                        <b>{dataset.name}</b>
+                        <small className="mono dataset-path">{dataset.path}</small>
+                      </td>
+                      <td className="numeric muted">{dataset.declared_records}</td>
+                      <td className="numeric">{dataset.actual_records}</td>
+                      <td>
+                        <span className={dataset.verified ? 'verify-ok' : 'verify-bad'}>
+                          {dataset.verified ? '一致' : '不一致'}
+                        </span>
+                      </td>
+                      <td className="mono muted">{dataset.sha256_prefix || '—'}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            <div className="eval-meta">
+              {manifest && (
+                <>
+                  清单版本 {manifest.version ?? '—'} · 清单更新 {formatTime(manifest.updated_at)} ·
+                  切分{' '}
+                  {Object.entries(manifest.splits ?? {})
+                    .map(([key, value]) => `${key} ${Math.round(value * 100)}%`)
+                    .join(' / ') || '—'}
+                  {manifest.authorization_status
+                    ? ` · 授权状态 ${manifest.authorization_status}`
+                    : ''}
+                  {manifest.private_assets ? ' · 含隐私资产' : ' · 不含隐私资产'}
+                </>
+              )}
+            </div>
+
+            {manifest?.synthetic && (
+              <InfoBlock
+                title="这些是合成数据，不能当作模型精度"
+                text="数据集是自建的确定性 fixture（含按文档定义的合成观察误差模型），因此它只能验证链路与校验逻辑是否生效，不能用来声称检测准确率。论文中引用时必须标注「合成数据」。"
+                muted
+              />
+            )}
+          </section>
+
+          <section className="panel eval-section">
+            <div className="panel-toolbar">
+              <h2>评测运行</h2>
+              <span className="muted">共 {summary.runs_total} 次</span>
+            </div>
+            {summary.runs.length === 0 ? (
+              <EmptyHint text="还没有评测运行记录。跑完离线评测后，这里会显示版本、指标与产物引用。" />
+            ) : (
+              <div className="stack">
+                {summary.runs.map(run => (
+                  <div key={`${run.dataset_version}-${run.created_at}`} className="eval-run">
+                    <KeyValue label="数据集版本" value={run.dataset_version} />
+                    <KeyValue label="系统版本" value={run.system_version} />
+                    <KeyValue label="运行时间" value={formatTime(run.created_at)} />
+                    <KeyValue
+                      label="指标"
+                      value={Object.entries(run.metrics)
+                        .map(([key, value]) => `${key}=${String(value)}`)
+                        .join(' · ') || '未记录'}
+                    />
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+        </>
+      )}
 
       <section className="panel eval-section">
         <div className="panel-header">
@@ -98,13 +196,25 @@ export function EvaluationPage() {
           <IconInfo size={16} />
         </span>
         <div>
-          <b>最近一次评测结果</b>
+          <b>为什么这里不写「准确率」</b>
           <p>
-            本地评测报告，需通过 <code>scripts/accept-stage-11.ps1</code> 生成。
-            当前前端未接入评测结果端点，因此不展示任何评测指标数字，避免编造结论。
+            感知数据集是确定性 fixture，标注与观测由同一套规则生成；在这样的数据上报准确率，
+            数字只反映生成器而不是模型。需要真实精度时，应使用授权的真实课堂素材并做双人标注，
+            再通过 <code>scripts/accept-stage-11.ps1</code> 生成报告。
           </p>
         </div>
       </section>
+    </div>
+  )
+}
+
+function EmptyHint({ text }: { text: string }) {
+  return (
+    <div className="state-box">
+      <span className="state-icon">
+        <IconInfo size={20} />
+      </span>
+      <p>{text}</p>
     </div>
   )
 }

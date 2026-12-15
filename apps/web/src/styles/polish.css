@@ -1,0 +1,1039 @@
+/* =========================================================================
+ * 收尾层
+ *
+ * 这里只放三类东西，别的一律回到 tokens.css / global.css / shell.css：
+ *   1. 统一的品牌标记（原先登录页与侧栏各画一套）；
+ *   2. 键盘可达性（:focus-visible）与禁用态——这两件事之前完全没写，
+ *      于是「按钮看起来能点」和「点了没反应」同时存在；
+ *   3. 窄屏布局（任务列表改卡片、侧栏滚动渐隐、步骤行收纳）。
+ *
+ * 放在最后加载，只做增量覆盖，不复制既有规则。
+ * ========================================================================= */
+
+/* ---------------------------------------------------------------- 品牌标记 */
+
+.brand-mark {
+  display: grid;
+  place-items: center;
+  flex: none;
+  border-radius: var(--radius-md);
+  background: var(--accent);
+  color: var(--accent-text);
+  font-weight: 500;
+  letter-spacing: 0;
+  user-select: none;
+}
+
+/* ---------------------------------------------------------------- 键盘可达 */
+
+/* 鼠标点击不出现焦点框，键盘导航必须出现——否则「用键盘走一遍」时完全看不到位置。 */
+:where(button, a, [role='tab'], summary, input, select, textarea):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: var(--radius-sm);
+}
+
+/* ---------------------------------------------------------------- 禁用态 */
+
+button:disabled,
+.secondary-button:disabled,
+.primary-button:disabled,
+.agent-tool:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+button:disabled:hover,
+.secondary-button:disabled:hover,
+.primary-button:disabled:hover {
+  /* 禁用按钮不该有 hover 反馈：那会让人以为点得动。 */
+  background: inherit;
+  transform: none;
+}
+
+/* ---------------------------------------------------------------- 外壳细节 */
+
+.agent-rail-brand {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.agent-rail-label-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.agent-rail-link {
+  color: var(--text-secondary);
+  text-decoration: none;
+  border-radius: var(--radius-sm);
+  padding: 2px 4px;
+}
+
+.agent-rail-link:hover {
+  background: var(--sidebar-hover);
+  color: var(--text-primary);
+}
+
+/* 列表到底时用渐隐收尾，而不是让最后一条的文字被边框切成两半。 */
+.agent-rail-scroll {
+  padding-bottom: var(--space-3);
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 28px), transparent 100%);
+  -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 28px), transparent 100%);
+}
+
+.agent-job {
+  padding: 9px 10px;
+}
+
+.agent-job-caret {
+  flex: none;
+  color: var(--text-tertiary);
+  opacity: 0;
+  transition: opacity var(--duration-fast) var(--ease);
+}
+
+.agent-job:hover .agent-job-caret,
+.agent-job.is-active .agent-job-caret {
+  opacity: 1;
+}
+
+/* 工具区里的按钮与链接保持同一套排版，一眼看出是同一组入口。 */
+.agent-tool--button {
+  width: 100%;
+  border: 0;
+  background: none;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.agent-account-wrap {
+  position: relative;
+  margin-top: var(--space-2);
+  border-top: 1px solid var(--border);
+}
+
+.agent-account {
+  margin-top: 0;
+  border-top: 0;
+}
+
+/* ---------------------------------------------------------------- 任务列表 */
+
+.job-table table {
+  table-layout: fixed;
+}
+
+.job-table th:nth-child(1) {
+  width: 34%;
+}
+
+.job-table th:nth-child(2) {
+  width: 88px;
+}
+
+.job-table th:nth-child(3) {
+  width: 150px;
+}
+
+.job-table th:nth-child(4) {
+  width: 140px;
+}
+
+.job-table th:nth-child(5) {
+  width: 124px;
+}
+
+.job-table th:nth-child(6) {
+  width: 84px;
+}
+
+.job-table th:nth-child(7) {
+  width: 48px;
+}
+
+.job-table td .table-link b {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.job-table td .table-link small {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.numeric {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.mono {
+  font-family: var(--font-mono);
+  font-size: var(--font-xs);
+  letter-spacing: 0;
+}
+
+.list-more {
+  display: flex;
+  justify-content: center;
+  padding: var(--space-3) 0 var(--space-4);
+  border-top: 1px solid var(--border);
+}
+
+/* 卡片视图默认隐藏，窄屏才出现——表格在 390px 下无论怎么压缩都会被裁列。 */
+.job-cards {
+  display: none;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.job-card {
+  padding: var(--space-3) var(--space-4);
+  border-bottom: 1px solid var(--border);
+}
+
+.job-card:last-child {
+  border-bottom: 0;
+}
+
+.job-card-main {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-3);
+  width: 100%;
+  border: 0;
+  background: none;
+  padding: 0;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.job-card-body {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.job-card-body b {
+  display: block;
+  font-size: var(--font-base);
+  font-weight: 500;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.job-card-body small {
+  display: block;
+  margin-top: 2px;
+  font-size: var(--font-xs);
+  color: var(--text-tertiary);
+}
+
+.job-card-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  margin-top: var(--space-2);
+  padding-left: 36px;
+}
+
+.job-card-foot .progress-cell {
+  flex: 1 1 auto;
+}
+
+/* ---------------------------------------------------------------- 步骤行 */
+
+.step-title {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+.step-title .step-name {
+  font-family: var(--font-mono);
+  font-size: var(--font-xs);
+  color: var(--text-tertiary);
+}
+
+.step-detail {
+  margin-top: 2px;
+}
+
+.step-detail summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: var(--font-xs);
+  color: var(--text-tertiary);
+  cursor: pointer;
+  list-style: none;
+}
+
+.step-detail summary::-webkit-details-marker {
+  display: none;
+}
+
+.step-detail summary::before {
+  content: '›';
+  display: inline-block;
+  transition: transform var(--duration-fast) var(--ease);
+}
+
+.step-detail[open] summary::before {
+  transform: rotate(90deg);
+}
+
+.step-detail code {
+  display: block;
+  margin-top: 4px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-subtle);
+  color: var(--text-secondary);
+  font-size: var(--font-xs);
+  word-break: break-all;
+}
+
+/* 状态用左侧色条而不是只靠小圆点：色盲用户也能分辨，扫读也更快。 */
+.step-row {
+  position: relative;
+}
+
+.step-row--failed::before,
+.step-row--running::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 8px;
+  bottom: 8px;
+  width: 2px;
+  border-radius: var(--radius-full);
+}
+
+.step-row--failed::before {
+  background: var(--danger);
+}
+
+.step-row--running::before {
+  background: var(--info);
+}
+
+/* ---------------------------------------------------------------- 空／错误态 */
+
+.state-box b {
+  font-size: var(--font-md);
+  font-weight: 500;
+  color: var(--text-primary);
+}
+
+.state-hint {
+  max-width: 46ch;
+  color: var(--text-secondary);
+  font-size: var(--font-sm);
+  line-height: var(--leading-normal);
+}
+
+/* 设置页里的说明块贴着键值表，需要一点上方呼吸。 */
+.settings-section .info-block {
+  margin-top: var(--space-3);
+}
+
+/* ---------------------------------------------------------------- 窄屏 */
+
+@media (max-width: 760px) {
+  .job-table {
+    display: none;
+  }
+
+  .job-cards {
+    display: block;
+  }
+
+  .metric-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .page-header {
+    flex-wrap: wrap;
+  }
+
+  .page-header .header-actions,
+  .page-header > .primary-button,
+  .page-header > .secondary-button {
+    width: 100%;
+  }
+
+  .panel-toolbar {
+    flex-wrap: wrap;
+    gap: var(--space-2);
+  }
+
+  .tabs {
+    width: 100%;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .tabs::-webkit-scrollbar {
+    display: none;
+  }
+
+  .tab {
+    flex: none;
+  }
+}
+
+@media (max-width: 520px) {
+  /* 统计卡在手机上保持两列：一列四张会把首屏全部吃掉，
+     用户要滑三屏才看到任务列表。 */
+  .metric-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: var(--space-2);
+  }
+
+  .metric-card {
+    padding: var(--space-3);
+  }
+
+  .metric-card strong {
+    font-size: var(--font-xl);
+  }
+
+  .metric-card small {
+    font-size: 11px;
+  }
+}
+
+/* ---------------------------------------------------------------- 证据浏览器 */
+
+/* 定位条里的编号很长，必须允许在任意位置断行，否则整行被裁掉一半。 */
+.ev-locate span {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+}
+
+.ev-locate code {
+  overflow-wrap: anywhere;
+}
+
+/* 单条证据时画面区不设上限会撑成一整屏空白。 */
+.ev-media {
+  max-height: 420px;
+}
+
+.ev-detail-actions {
+  flex-wrap: wrap;
+}
+
+/* ---------------------------------------------------------------- 报告问答 */
+
+/* 消息多了以后输入框会被顶到页面外面，而「问下一个问题」恰恰是最常做的动作。
+   消息区自己滚动，输入框吸在面板底部。 */
+.qa-messages {
+  max-height: 46vh;
+  overflow-y: auto;
+}
+
+.qa-composer {
+  position: sticky;
+  bottom: 0;
+  background: var(--surface);
+  padding-top: var(--space-2);
+}
+
+.qa-toolbar {
+  display: flex;
+  justify-content: flex-end;
+}
+
+/* ---------------------------------------------------------------- 键值表 */
+
+/* 值比较长时（模型名后面带「（当前配置）」）会换行，两端对齐会让
+   标签也一起下沉，看起来像错位。标签固定顶部，值右对齐、可断行。 */
+.key-value {
+  align-items: flex-start;
+}
+
+.key-value span {
+  flex: none;
+}
+
+.key-value b {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-weight: 500;
+  line-height: var(--leading-normal);
+}
+
+/* ---------------------------------------------------------------- 首页 */
+
+.agent-hero {
+  padding-top: var(--space-8);
+}
+
+.agent-hero .brand-mark {
+  margin: 0 auto var(--space-4);
+}
+
+.agent-step {
+  padding: var(--space-4);
+}
+
+/* ---------------------------------------------------------------- 任务页签 */
+
+/* 页签行与上下文条是 flex 子项，默认 flex-shrink:1 会在窄屏被压扁，
+   表现是页签只剩半截、被下面的操作按钮盖住。 */
+.agent-context,
+.agent-tabs,
+.agent-stream-note {
+  flex: none;
+}
+
+.agent-tabs {
+  min-height: 44px;
+  scrollbar-width: none;
+}
+
+.agent-tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.agent-tab {
+  flex: none;
+}
+
+/* 中性计数徽标：数量不是「待复核」，用橙色会让人以为需要处理。 */
+.count-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: var(--radius-full);
+  background: var(--surface-subtle);
+  color: var(--text-secondary);
+  font-size: var(--font-xs);
+  font-weight: 400;
+  white-space: nowrap;
+}
+
+/* 新增状态（CREATED / UPLOADING）沿用同一套徽标样式，
+   否则徽标会掉回默认底色，看起来像「没有状态」。 */
+.status-created,
+.status-uploading {
+  background: var(--surface-subtle);
+  color: var(--text-secondary);
+}
+
+.status-uploading .status-dot {
+  background: var(--info);
+}
+
+/* ---------------------------------------------------------------- 评测中心 */
+
+.count-chip.is-warn {
+  background: var(--danger-subtle);
+  color: var(--danger);
+}
+
+.verify-ok {
+  color: var(--success);
+  font-size: var(--font-sm);
+}
+
+.verify-bad {
+  color: var(--danger);
+  font-size: var(--font-sm);
+  font-weight: 500;
+}
+
+.dataset-path {
+  display: block;
+  margin-top: 2px;
+  color: var(--text-tertiary);
+  overflow-wrap: anywhere;
+}
+
+.eval-run {
+  padding: var(--space-3) 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.eval-run:last-child {
+  border-bottom: 0;
+}
+
+/* ---------------------------------------------------------------- 三智能体协作链 */
+
+.chain {
+  display: flex;
+  align-items: stretch;
+  gap: 6px;
+  margin: var(--space-3) 0 var(--space-4);
+  padding: var(--space-3);
+  border-radius: var(--radius-lg);
+  background: var(--surface-subtle);
+  overflow-x: auto;
+}
+
+.chain-node {
+  flex: 1 1 0;
+  min-width: 132px;
+  /* 四张卡等高：职责行数不同时，矮的卡会显成「没做完」。 */
+  min-height: 104px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 9px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color var(--duration-fast) var(--ease),
+    box-shadow var(--duration-fast) var(--ease);
+}
+
+.chain-node:hover {
+  border-color: var(--border-strong);
+  box-shadow: var(--shadow-1);
+}
+
+.chain-node.is-active {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-subtle);
+}
+
+.chain-node__top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.chain-node__top b {
+  font-size: var(--font-sm);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.chain-node__count {
+  font-size: var(--font-xs);
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.chain-node__duty {
+  font-size: var(--font-xs);
+  color: var(--text-secondary);
+}
+
+.chain-node__handoff {
+  font-size: var(--font-xs);
+  color: var(--text-tertiary);
+}
+
+.chain-node__model {
+  margin-top: 2px;
+  font-size: 11px;
+  color: var(--text-tertiary);
+}
+
+/* 未参与的角色不该看起来像已完成。 */
+.chain-node.state-idle {
+  opacity: 0.62;
+}
+
+.chain-node.state-running {
+  border-color: var(--info-border);
+}
+
+.chain-node.state-failed {
+  border-color: var(--danger-border);
+  background: var(--danger-subtle);
+}
+
+.chain-arrow {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 22px;
+  color: var(--border-strong);
+}
+
+.chain-arrow--gate {
+  color: var(--warning);
+}
+
+.chain-hint {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin: calc(-1 * var(--space-2)) 0 var(--space-3);
+  font-size: var(--font-sm);
+  color: var(--text-secondary);
+}
+
+/* 角色配色：只用于徽标与左边线，不铺大面积底色。 */
+.role-observer {
+  --role-color: var(--info);
+  --role-bg: var(--info-subtle);
+  --role-border: var(--info-border);
+}
+
+.role-calculator {
+  --role-color: var(--success);
+  --role-bg: var(--success-subtle);
+  --role-border: var(--success-border);
+}
+
+.role-narrator {
+  --role-color: var(--accent);
+  --role-bg: var(--accent-subtle);
+  --role-border: var(--accent-border);
+}
+
+.role-gate {
+  --role-color: var(--warning);
+  --role-bg: var(--warning-subtle);
+  --role-border: var(--warning-border);
+}
+
+.role-chip {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  padding: 2px 7px;
+  border-radius: var(--radius-full);
+  border: 1px solid var(--role-border);
+  background: var(--role-bg);
+  color: var(--role-color);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+
+/* ---------------------------------------------------------------- 报告来源分解 */
+
+.provenance-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: var(--space-2);
+}
+
+.provenance-item {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-3);
+  padding: var(--space-3);
+  border-radius: var(--radius-md);
+  background: var(--surface-subtle);
+}
+
+.provenance-item b {
+  display: block;
+  font-size: var(--font-sm);
+  font-weight: 500;
+  color: var(--text-primary);
+}
+
+.provenance-item p {
+  margin: 2px 0 0;
+  font-size: var(--font-xs);
+  color: var(--text-secondary);
+  line-height: var(--leading-normal);
+}
+
+/* ---------------------------------------------------------------- 对话页侧栏出口 */
+
+.cw-side__foot {
+  display: flex;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  padding: 10px 12px 14px;
+  border-top: 1px solid var(--cw-border);
+}
+
+.cw-side__link {
+  padding: 5px 9px;
+  border-radius: var(--radius-full);
+  background: var(--cw-surface);
+  border: 1px solid var(--cw-border);
+  color: var(--cw-text-soft);
+  font-size: 12px;
+  text-decoration: none;
+}
+
+.cw-side__link:hover {
+  background: var(--cw-surface-sunken);
+  color: var(--cw-text);
+}
+
+@media (max-width: 720px) {
+  /* 窄屏：协作链改成两行卡片，箭头竖排会很挤，直接隐藏箭头靠顺序理解。 */
+  .chain {
+    flex-wrap: wrap;
+  }
+
+  .chain-node {
+    flex: 1 1 44%;
+    min-width: 0;
+  }
+
+  .chain-arrow {
+    display: none;
+  }
+}
+
+/* 首页入口处的角色说明：一行、轻量，不做成图。 */
+.agent-hero-roles {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: var(--space-4) 0 0;
+  font-size: var(--font-xs);
+  color: var(--text-tertiary);
+}
+
+/* 侧栏任务列表的固定出口：滚动区裁切处不再是一行半截文字。 */
+.agent-rail-more {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  margin: 0 var(--space-3) var(--space-2);
+  padding: 6px;
+  border-radius: var(--radius-md);
+  color: var(--text-tertiary);
+  font-size: var(--font-xs);
+  text-decoration: none;
+}
+
+.agent-rail-more:hover {
+  background: var(--sidebar-hover);
+  color: var(--text-secondary);
+}
+
+/* ---------------------------------------------------------------- 模型调用台账 */
+
+/* 一行一个模型：左边是身份（模型名 + 能力 + Provider），右边是数字。
+   数字右对齐、禁止换行，否则「平均 8.0 秒」会被拆成两行。 */
+.model-call-list {
+  display: grid;
+  gap: var(--space-2);
+  margin-bottom: var(--space-3);
+}
+
+.model-call-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-md);
+  background: var(--surface-subtle);
+}
+
+.model-call-id {
+  min-width: 0;
+}
+
+.model-call-id b {
+  display: block;
+  font-size: var(--font-sm);
+  font-weight: 500;
+  color: var(--text-primary);
+  /* 自建端点的模型名可能很长（带路径），必须在任意位置断行。 */
+  overflow-wrap: anywhere;
+}
+
+.model-call-id small {
+  color: var(--text-tertiary);
+  font-size: var(--font-xs);
+}
+
+.model-call-nums {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: var(--space-2);
+  flex: none;
+  font-size: var(--font-xs);
+  color: var(--text-secondary);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.model-call-failed {
+  color: var(--danger);
+}
+
+.model-call-total {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--border);
+  font-size: var(--font-xs);
+  color: var(--text-secondary);
+}
+
+/* 「当前配置」收进折叠区：它回答的是另一个问题，不该和「本次实际调用」抢注意力。 */
+.model-config-details {
+  margin-top: var(--space-3);
+  padding-bottom: var(--space-3);
+  border-bottom: 1px solid var(--border);
+  margin-bottom: var(--space-3);
+}
+
+.model-config-details > summary {
+  cursor: pointer;
+  font-size: var(--font-xs);
+  color: var(--text-tertiary);
+  list-style: none;
+}
+
+.model-config-details > summary::-webkit-details-marker {
+  display: none;
+}
+
+.model-config-details > summary::before {
+  content: '▸ ';
+}
+
+.model-config-details[open] > summary::before {
+  content: '▾ ';
+}
+
+@media (max-width: 560px) {
+  .model-call-row {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+
+  .model-call-nums {
+    justify-content: flex-start;
+  }
+}
+
+/* ---------------------------------------------------------------- 自建端点 */
+
+/* 用 details 折叠而不是新开一页：换模型这件事和「当前选了哪个模型」是同一个
+   问题，分到两页会让用户在两处之间反复跳。 */
+.endpoint-box {
+  margin-top: var(--space-4);
+  padding: var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface-subtle);
+}
+
+.endpoint-box > summary {
+  cursor: pointer;
+  font-size: var(--font-sm);
+  font-weight: 500;
+  color: var(--text-primary);
+  list-style: none;
+}
+
+.endpoint-box > summary::-webkit-details-marker {
+  display: none;
+}
+
+.endpoint-box > summary::before {
+  content: '▸ ';
+  color: var(--text-tertiary);
+}
+
+.endpoint-box[open] > summary::before {
+  content: '▾ ';
+}
+
+.endpoint-box > p {
+  margin: var(--space-2) 0 var(--space-3);
+}
+
+.endpoint-list {
+  list-style: none;
+  margin: 0 0 var(--space-3);
+  padding: 0;
+  display: grid;
+  gap: var(--space-2);
+}
+
+.endpoint-list li {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+
+.endpoint-list__id {
+  min-width: 0;
+  display: grid;
+  gap: 1px;
+}
+
+.endpoint-list__id b {
+  font-size: var(--font-sm);
+  font-weight: 500;
+}
+
+.endpoint-list__id small {
+  color: var(--text-tertiary);
+  font-size: var(--font-xs);
+  /* 地址与模型名可能很长，必须在任意位置断行。 */
+  overflow-wrap: anywhere;
+}
+
+.endpoint-form {
+  display: grid;
+  gap: var(--space-3);
+}
+
+.endpoint-form label {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.endpoint-form input {
+  width: 100%;
+}
+
+.endpoint-form > button {
+  justify-self: start;
+}
+
+@media (min-width: 720px) {
+  .endpoint-form {
+    grid-template-columns: 1fr 1fr;
+  }
+
+  .endpoint-form > button {
+    grid-column: 1 / -1;
+  }
+}
+
+

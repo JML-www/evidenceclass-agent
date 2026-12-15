@@ -6,6 +6,7 @@ import { ForgotPasswordPage } from '../app/ForgotPasswordPage'
 import { LandingPage } from '../app/LandingPage'
 import { RegisterPage } from '../app/RegisterPage'
 import { TaskWorkspace } from '../app/TaskWorkspace'
+import { ChatPage } from '../features/chat/ChatPage'
 import { JobsPage } from '../features/jobs/JobsPage'
 import { NewAnalysisPage } from '../features/analysis/NewAnalysisPage'
 import { RunPage } from '../features/run/RunPage'
@@ -58,6 +59,9 @@ export function AppRoutes() {
       <Route path="/login" element={<AuthPage />} />
       <Route path="/register" element={<RegisterPage />} />
       <Route path="/forgot-password" element={<ForgotPasswordPage />} />
+
+      {/* 对话式工作台：自带三栏布局，不套 AppShell，避免出现双侧重栏 */}
+      <Route path="/chat" element={<ChatPage />} />
 
       <Route element={<AppShell />}>
         <Route path="/" element={<LandingPage />} />

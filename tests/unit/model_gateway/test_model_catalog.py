@@ -208,7 +208,14 @@ def test_public_view_exposes_what_the_picker_needs_and_nothing_private():
         "superseded_by",
         "billing_hint",
         "requires_api_key",
+        # 自建端点条目的来源标记。它只是「这条来自我填的那个地址」，
+        # 不是连接信息——base_url 与 api_key 永远不进入这个对象。
+        "endpoint_id",
     }
+    # 内置条目不来自任何自建端点，这里必须是 None（而不是空串或某个 UUID）。
+    assert row["endpoint_id"] is None
+    assert "api_key" not in row
+    assert "base_url" not in row
     assert row["free"] is True
     assert row["capability"] == VISION
     assert row["external"] is True

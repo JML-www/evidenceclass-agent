@@ -64,7 +64,7 @@ export function InteractiveQa({ jobId }: { jobId: string }) {
     try {
       let id = conversationId
       if (!id) {
-        const conversation = await createConversation(`报告问答 · ${jobId}`, jobId)
+        const conversation = await createConversation(`报告问答 · ${jobId.slice(0, 8)}`, jobId)
         id = conversation.conversation_id
         setConversationId(id)
         window.localStorage.setItem(`evidenceclass.conversation_id.${jobId}`, id)
@@ -133,9 +133,8 @@ export function InteractiveQa({ jobId }: { jobId: string }) {
                     <span className="evidence-unavailable">未找到足够证据</span>
                   )}
                 </div>
-                <small className="muted">
-                  来源：{item.source} · {item.evidence_available ? '证据可用' : '证据不足'}
-                  {item.limitations.length ? ` · ${item.limitations[0]}` : ''}
+                <small className="muted" title={`${item.source} ${item.limitations.join('；')}`}>
+                  来源：{sourceLabel(item.source)} · {item.evidence_available ? '证据可用' : '证据不足'}
                 </small>
                 <div className="feedback-actions">
                   <button
@@ -214,6 +213,20 @@ export function InteractiveQa({ jobId }: { jobId: string }) {
       </form>
     </>
   )
+}
+
+/**
+ * 把后端的来源标识写成用户能读的话。
+ *
+ * 原来直接把 `zhipu-glm/glm-4-flash-250414` 印在界面上，后面还跟着一句
+ * 「仅限使用当前 conversation 绑定的 EvidenceItem…」——那是给开发者看的约束说明，
+ * 拿来当面向用户的来源注释，等于把实现细节丢给了用户。
+ */
+function sourceLabel(source: string): string {
+  if (!source || source === 'unknown') return '未记录来源'
+  if (source.startsWith('zhipu-glm/')) return `智谱 ${source.slice('zhipu-glm/'.length)}`
+  if (source.startsWith('local/')) return `本机模型 ${source.slice('local/'.length)}`
+  return source
 }
 
 function pairMessages(messages: ConversationMessage[]): Answer[] {

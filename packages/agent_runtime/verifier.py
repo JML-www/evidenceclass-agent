@@ -60,7 +60,11 @@ class ClaimVerifier:
     _psychological = re.compile(
         r"\b(motivation|intent|attitude|engagement quality|interest|attention level"
         r"|learning outcome|ability|potential)\b"
-        r"|心理|动机|态度|认真程度|积极性|投入度|厌学|注意力不集中|学习效果|能力|潜力|兴趣|主动性",
+        r"|心理|动机|态度|认真程度|积极性|投入度|厌学|学习效果|能力|潜力|兴趣|主动性"
+        # 固定短语「注意力不集中」会被插入副词绕过（「注意力明显不集中」曾实测通过），
+        # 因此允许中间最多 4 个字符。只覆盖断言式的状态词，不含「注意力水平无法判断」
+        # 这类免责表述——那些是模型在自陈局限，不该被当成推断。
+        r"|注意力.{0,4}(?:不集中|分散|涣散|下降|不专注)",
         re.I,
     )
     # Identity / ranking vocabulary.  The product boundary forbids conclusions

@@ -2,6 +2,7 @@ import React from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import { listJobs } from '../api/client'
+import { BrandMark } from '../components'
 import { IconArrowRight, IconEvidence, IconNew, IconShield, IconUpload } from '../components/icons'
 import { modeText, relativeTime, statusText, statusTone, workspacePath } from '../lib/constants'
 
@@ -18,10 +19,10 @@ export function LandingPage() {
   return (
     <div className="agent-landing">
       <header className="agent-hero">
-        <span className="agent-hero-mark">灵</span>
+        <BrandMark size={52} />
         <h1>开始一次课堂分析</h1>
         <p>
-          上传课堂图片或短视频，Agent 会把结论逐条落到可回溯的证据上：
+          上传课堂图片或短视频，智能体会把结论逐条落到可回溯的证据上：
           每条结论都能定位到具体时刻与画面区域，没有证据支撑的结论不会被输出。
         </p>
         <div className="agent-hero-actions">
@@ -34,6 +35,17 @@ export function LandingPage() {
             <IconArrowRight size={15} />
           </Link>
         </div>
+        {/* 三个智能体的分工写在入口，而不是只写在论文里：用户第一眼就知道
+            「看、算、写」是三件不同的事，最后一道门不由模型决定。 */}
+        <p className="agent-hero-roles">
+          <span className="role-chip role-observer">观测者看</span>
+          <span aria-hidden="true">→</span>
+          <span className="role-chip role-calculator">计算者算</span>
+          <span aria-hidden="true">→</span>
+          <span className="role-chip role-narrator">表述者写</span>
+          <span aria-hidden="true">→</span>
+          <span className="role-chip role-gate">校验门放行</span>
+        </p>
       </header>
 
       <section className="agent-steps">

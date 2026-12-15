@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import json
 import secrets
+import time
 from typing import Any
 from uuid import UUID
 
@@ -40,11 +41,18 @@ def verify_password(password: str, encoded: str) -> bool:
 
 
 class TokenService:
-    def __init__(self, secret: str) -> None:
+    def __init__(self, secret: str, ttl_seconds: int = 43200) -> None:
         self._secret = secret.encode("utf-8")
+        self._ttl_seconds = ttl_seconds
 
     def issue(self, *, user_id: UUID, workspace_id: UUID | None) -> str:
-        payload = {"sub": str(user_id), "workspace_id": str(workspace_id) if workspace_id else None}
+        now = int(time.time())
+        payload = {
+            "sub": str(user_id),
+            "workspace_id": str(workspace_id) if workspace_id else None,
+            "iat": now,
+            "exp": now + self._ttl_seconds,
+        }
         encoded = self._encode(payload)
         signature = hmac.new(self._secret, encoded.encode(), hashlib.sha256).digest()
         return "ec1." + encoded + "." + self._b64(signature)
@@ -59,8 +67,11 @@ class TokenService:
                 raise ValueError
             payload = json.loads(base64.urlsafe_b64decode(encoded + "==").decode("utf-8"))
             user_id = UUID(str(payload["sub"]))
+            expires_at = int(payload["exp"])
         except (ValueError, KeyError, TypeError, json.JSONDecodeError):
             raise ValueError("invalid access token") from None
+        if expires_at <= int(time.time()):
+            raise ValueError("invalid access token")
         return {"user_id": user_id, "workspace_id": payload.get("workspace_id")}
 
     @staticmethod

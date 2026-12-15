@@ -1,3 +1,7 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
 from time import sleep
 from uuid import uuid4
 
@@ -21,9 +25,21 @@ from packages.agent_runtime import (
     ToolRegistryError,
     ToolTimeoutError,
     WorkerInterrupted,
-    build_langgraph,
-    invoke_langgraph,
 )
+
+#: 一张能算出证据的确定性负载。**没有它图就必须失败**（见 `test_missing_payload_fails`），
+#: 所以凡是断言「运行成功」的用例都要带上——这正是这条契约的意义。
+FIXTURE = Path(__file__).resolve().parents[3] / "fixtures" / "structured" / "video-demo.json"
+
+
+def payload_context(**extra: object) -> dict[str, object]:
+    context: dict[str, object] = {
+        "workspace_id": "ws-test",
+        "structured_payload": json.loads(FIXTURE.read_text(encoding="utf-8")),
+        "asset_refs": ["video-demo.json"],
+    }
+    context.update(extra)
+    return context
 
 
 def make_state(mode: str = "video", tools: list[str] | None = None) -> AgentState:
@@ -41,14 +57,14 @@ def make_state(mode: str = "video", tools: list[str] | None = None) -> AgentStat
 
 def test_graph_skips_asr_for_video_without_audio():
     state = make_state()
-    result = AgentGraph().run(state, context={"has_audio": False})
+    result = AgentGraph().run(state, context=payload_context(has_audio=False))
     assert result.final_status == "SUCCEEDED"
     assert "transcribe_audio" not in result.completed_nodes
 
 
 def test_graph_routes_image_without_video_tools():
     state = make_state("image", ["inspect_media", "observe_image"])
-    result = AgentGraph().run(state, context={})
+    result = AgentGraph().run(state, context=payload_context())
     assert result.final_status == "SUCCEEDED"
     assert "plan_image_analysis" in result.completed_nodes
     assert "transcribe_audio" not in result.completed_nodes
@@ -57,17 +73,48 @@ def test_graph_routes_image_without_video_tools():
 def test_graph_stops_for_high_risk_review():
     graph = AgentGraph()
     state = make_state()
-    result = graph.run(state, context={"high_risk": True})
+    result = graph.run(state, context=payload_context(high_risk=True))
     assert result.final_status == "NEEDS_REVIEW"
     assert result.requires_review is True
     assert result.current_node == "create_review_items"
     resumed = graph.run(
         state,
-        context={"review_decision": "APPROVED"},
+        context=payload_context(review_decision="APPROVED"),
         resume=True,
     )
     assert resumed.final_status == "SUCCEEDED"
     assert resumed.requires_review is False
+
+
+def test_missing_payload_fails_instead_of_publishing():
+    """没有输入就不能装作分析成功。
+
+    这条是「删掉图上一个节点，任务必须失败」的可执行版本：没有 payload 时
+    `compute_metrics` 什么也算不出来，此时继续发布就是发一份没有指标的报告。
+    """
+
+    result = AgentGraph().run(make_state(), context={"workspace_id": "ws-test"})
+
+    assert result.final_status == "FAILED"
+    # fail_job 会把最后一句话改成 "job failed"，原因在它前面那一行。
+    assert any("no structured payload" in line for line in result.trace)
+
+
+def test_publish_refuses_when_no_evidence_was_produced():
+    """转写路径不经过 compute_metrics，所以「无输入即失败」管不到它。
+
+    曾经的表现：不给转写分段，图一路走到 ``publish_report``，把一份既没有证据
+    也没有正文的报告标成 ``SUCCEEDED``。这条用例锁住发布前的最后一道检查。
+    """
+
+    result = AgentGraph().run(
+        make_state("video"),
+        context={"workspace_id": "ws-test", "transcript_only": True},
+    )
+
+    assert result.final_status == "FAILED"
+    assert result.evidence_ids == []
+    assert any("publication refused" in line for line in result.trace)
 
 
 @pytest.mark.parametrize(
@@ -78,30 +125,45 @@ def test_graph_stops_for_high_risk_review():
         ("image", {}, "observe_image", "transcribe_audio"),
     ],
 )
-def test_langgraph_runs_three_conditioned_trajectories(mode, context, expected, absent):
-    state = make_state(mode)
-    graph = build_langgraph()
-    result = invoke_langgraph(state, context=context, graph=graph)
+def test_graph_runs_three_conditioned_trajectories(mode, context, expected, absent):
+    """原本由 LangGraph 试做版覆盖的三条路由，迁到 AgentGraph 上。"""
+
+    result = AgentGraph().run(make_state(mode), context=payload_context(**context))
+
     assert result.final_status == "SUCCEEDED"
     assert expected in result.completed_nodes
     if absent:
         assert absent not in result.completed_nodes
-    snapshot = graph.get_state({"configurable": {"thread_id": str(state.run_id)}})
-    assert snapshot.values["agent_state"].graph_version == "classroom-langgraph.v0.1"
 
 
 def test_transcript_only_plan_skips_media_observation():
-    result = invoke_langgraph(make_state("structured"), context={"transcript_only": True})
+    result = AgentGraph().run(
+        make_state("structured"),
+        context=payload_context(
+            transcript_only=True,
+            # 转写路径不经过 compute_metrics，所以证据只能来自转写本身。
+            # 不给分段的话这条路一个证据都没有，发布前会被拦下（见下一条用例）。
+            transcript_segments=["教师：请看黑板。", "教师：第一题谁来做？"],
+            audio_asset_ref="lesson.wav",
+        ),
+    )
     assert result.final_status == "SUCCEEDED"
+    assert result.evidence_ids
     assert "ingest_transcript" in result.completed_nodes
     assert "observe_media" not in result.completed_nodes
 
 
-def test_langgraph_persistent_verifier_failure_stops_at_repair_budget():
-    result = invoke_langgraph(
+def test_persistent_verifier_failure_stops_at_repair_budget():
+    """一直被校验门拒绝时，修到上限就必须转人工，不能无限重试也不能放行。"""
+
+    result = AgentGraph().run(
         make_state(),
-        context={"verifier_failures": 1, "persistent_verifier_failure": True},
+        context=payload_context(
+            # 心理推断：校验门一定会拦，且改写同样的草稿仍会被拦。
+            draft_report="本班学生的注意力明显不集中。",
+        ),
     )
+
     assert result.final_status == "NEEDS_REVIEW"
     assert result.repair_rounds == 2
     assert "create_review_items" in result.completed_nodes
@@ -111,7 +173,8 @@ def test_checkpoint_resume_does_not_repeat_observation():
     checkpoints = CheckpointStore()
     graph = AgentGraph(checkpoints=checkpoints)
     state = make_state()
-    context = {"has_audio": True}
+    # 带负载：图没有输入就会失败，续跑也一样（否则「续跑」本身就绕过了新契约）。
+    context = payload_context(has_audio=True)
     with pytest.raises(WorkerInterrupted):
         graph.run(state, context=context, crash_after="observe_media")
     assert context["vlm_calls"] == 1

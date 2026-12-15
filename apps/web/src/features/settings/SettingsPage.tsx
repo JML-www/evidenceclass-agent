@@ -4,9 +4,12 @@ import {
   addWorkspaceMember,
   checkModel,
   clearSession,
+  createModelEndpoint,
   currentWorkspaceId,
+  deleteModelEndpoint,
   getMe,
   getModels,
+  getSystemInfo,
   getWorkspacePolicy,
   isMockApi,
   listWorkspaceMembers,
@@ -18,6 +21,7 @@ import {
   updateWorkspaceMember,
   updateWorkspacePolicy,
   type ModelCatalog,
+  type ModelEndpointInput,
   type ModelOption,
 } from '../../api/client'
 import { ErrorState, InfoBlock, KeyValue, LoadingState, PageHeader } from '../../components'
@@ -121,6 +125,14 @@ export function SettingsPage() {
   const queryClient = useQueryClient()
 
   const meQuery = useQuery({ queryKey: ['me'], queryFn: getMe, enabled: !isMockApi })
+  // 运行环境由服务端自述：数据库、对象存储、执行方式都不能靠前端猜。
+  const systemQuery = useQuery({
+    queryKey: ['systemInfo'],
+    queryFn: getSystemInfo,
+    enabled: !isMockApi,
+    staleTime: 60_000,
+  })
+  const system = systemQuery.data
   const membersQuery = useQuery({
     queryKey: ['workspace-members'],
     queryFn: listWorkspaceMembers,
@@ -142,6 +154,15 @@ export function SettingsPage() {
   const [busy, setBusy] = React.useState(false)
   const [notice, setNotice] = React.useState('')
   const [failure, setFailure] = React.useState('')
+  // 自建端点表单。默认值给本机 Ollama 的常见地址——它是「换基底模型」
+  // 最常见的第一步，填一个能直接用的值比留空更省事。
+  const [endpointForm, setEndpointForm] = React.useState<ModelEndpointInput>({
+    label: '',
+    base_url: 'http://127.0.0.1:11434/v1',
+    api_key: '',
+    text_model: '',
+    vision_model: '',
+  })
 
   const isOwner = meQuery.data?.role === 'OWNER'
   const members = membersQuery.data ?? []
@@ -248,6 +269,34 @@ export function SettingsPage() {
       await queryClient.invalidateQueries({ queryKey: ['models'] })
     }, '模型选择已更新，之后的任务会使用新模型')
 
+  const endpoints = catalog?.endpoints ?? []
+
+  const saveEndpoint = (event: React.FormEvent) => {
+    event.preventDefault()
+    void run(async () => {
+      await createModelEndpoint({
+        ...endpointForm,
+        text_model: endpointForm.text_model?.trim() || null,
+        vision_model: endpointForm.vision_model?.trim() || null,
+      })
+      // 目录是服务端派生的：重新拉一次，新端点才会出现在上面的下拉里。
+      await queryClient.invalidateQueries({ queryKey: ['models'] })
+      setEndpointForm({
+        label: '',
+        base_url: 'http://127.0.0.1:11434/v1',
+        api_key: '',
+        text_model: '',
+        vision_model: '',
+      })
+    }, '端点已保存。现在可以在上面的「文本模型 / 视觉模型」下拉里选到它。')
+  }
+
+  const removeEndpoint = (endpointId: string, label: string) =>
+    void run(async () => {
+      await deleteModelEndpoint(endpointId)
+      await queryClient.invalidateQueries({ queryKey: ['models'] })
+    }, `已删除端点「${label}」`)
+
   /**
    * 一次测完两条链路。
    *
@@ -305,15 +354,39 @@ export function SettingsPage() {
 
       <section className="panel settings-section">
         <h3 className="section-title">运行环境</h3>
-        <KeyValue label="API 模式" value={isMockApi ? 'Mock（离线示例）' : '真实 API'} />
-        <KeyValue
-          label="数据来源"
-          value={isMockApi ? '前端内置示例数据' : '后端服务与 PostgreSQL'}
-        />
-        <KeyValue
-          label="分析链路"
-          value="抽帧 · 视觉观察 · 语音转写 · 画面文字（已接入）"
-        />
+        {isMockApi ? (
+          <KeyValue label="数据来源" value="前端内置示例数据（未连接后端）" />
+        ) : systemQuery.isLoading ? (
+          <p className="muted-line">正在读取服务端配置…</p>
+        ) : system ? (
+          <>
+            {/* 这里曾经写死「后端服务与 PostgreSQL」。本地零依赖模式跑的是 SQLite，
+                界面却在陈述一件不成立的事，用户按这个前提排查只会更困惑。 */}
+            <KeyValue label="数据库" value={system.database_label} />
+            <KeyValue label="对象存储" value={system.object_store_label} />
+            <KeyValue label="执行方式" value={system.worker_label} />
+            <KeyValue
+              label="分析链路"
+              value="抽帧 · 视觉观察 · 语音转写 · 画面文字（按素材可用性自动跳过）"
+            />
+            {!system.object_store_durable && (
+              <InfoBlock
+                title="产物不会持久保存"
+                text="当前对象存储是进程内内存态：服务重启后报告、指标与媒体都会丢失，数据库里会留下指向空对象的记录。长期使用请设置 EVIDENCECLASS_OBJECT_STORE=file（本地）或 minio（集群）。"
+                muted
+              />
+            )}
+            {!system.worker_isolated && (
+              <InfoBlock
+                title="执行与分析在同一个进程"
+                text="当前由 API 进程直接执行分析，适合单机演示与实验；并发压力大时应改用 Celery 队列，把执行与接口分开。"
+                muted
+              />
+            )}
+          </>
+        ) : (
+          <p className="muted-line">暂时读不到服务端配置。</p>
+        )}
       </section>
 
       <section className="panel settings-section">
@@ -487,7 +560,9 @@ export function SettingsPage() {
               {catalog.text_models.map(option => (
                 <option key={option.id} value={option.id}>
                   {option.label}
-                  {!option.external ? '（离线）' : ''}
+                  {/* label 里已经写了「（离线）」的，不要再补一个——
+                      现在会出现「本地 Qwen（离线）（离线）」。 */}
+                  {!option.external && !option.label.includes('离线') ? '（离线）' : ''}
                 </option>
               ))}
             </select>
@@ -507,7 +582,9 @@ export function SettingsPage() {
               {catalog.vision_models.map(option => (
                 <option key={option.id} value={option.id}>
                   {option.label}
-                  {!option.external ? '（离线）' : ''}
+                  {/* label 里已经写了「（离线）」的，不要再补一个——
+                      现在会出现「本地 Qwen（离线）（离线）」。 */}
+                  {!option.external && !option.label.includes('离线') ? '（离线）' : ''}
                 </option>
               ))}
             </select>
@@ -522,6 +599,114 @@ export function SettingsPage() {
             <p className="muted-line">
               语音与文字识别在本地运行，不需要联网。
             </p>
+
+            {/* 换基底模型的入口。放在「模型能力」里面而不是单独一页：
+                用户在这里选模型，发现列表里没有自己的模型时，答案应该就在同一屏。 */}
+            <details className="endpoint-box" open={endpoints.length > 0}>
+              <summary>自建端点（换成你自己的模型）</summary>
+              <p className="muted-line">
+                填一个 OpenAI 兼容地址即可，保存后就能在上面两个下拉里选到它。
+                地址是 127.0.0.1 / localhost 时不算数据出境；指向其它主机时按云端处理，
+                受上面的出境策略约束。密钥明文保存在本机数据库，界面不回显。
+              </p>
+
+              {endpoints.length > 0 && (
+                <ul className="endpoint-list">
+                  {endpoints.map(item => (
+                    <li key={item.id}>
+                      <div className="endpoint-list__id">
+                        <b>{item.label}</b>
+                        <small>{item.base_url}</small>
+                        <small>
+                          {[
+                            item.text_model ? `文本 ${item.text_model}` : '',
+                            item.vision_model ? `视觉 ${item.vision_model}` : '',
+                          ]
+                            .filter(Boolean)
+                            .join(' · ') || '未填写模型名'}
+                          {item.has_api_key ? ' · 已填密钥' : ' · 无密钥'}
+                        </small>
+                      </div>
+                      <button
+                        type="button"
+                        className="secondary-button"
+                        disabled={!isOwner || busy}
+                        onClick={() => removeEndpoint(item.id, item.label)}
+                      >
+                        删除
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+
+              <form className="endpoint-form" onSubmit={saveEndpoint}>
+                <label>
+                  <span className="field-label">名称</span>
+                  <input
+                    value={endpointForm.label}
+                    required
+                    maxLength={64}
+                    placeholder="例如 本机 vLLM"
+                    disabled={!isOwner || busy}
+                    onChange={event =>
+                      setEndpointForm({ ...endpointForm, label: event.target.value })
+                    }
+                  />
+                </label>
+                <label>
+                  <span className="field-label">地址（OpenAI 兼容）</span>
+                  <input
+                    value={endpointForm.base_url}
+                    required
+                    pattern="^https?://.*"
+                    placeholder="http://127.0.0.1:11434/v1"
+                    disabled={!isOwner || busy}
+                    onChange={event =>
+                      setEndpointForm({ ...endpointForm, base_url: event.target.value })
+                    }
+                  />
+                </label>
+                <label>
+                  <span className="field-label">API Key（可留空）</span>
+                  <input
+                    type="password"
+                    value={endpointForm.api_key}
+                    autoComplete="off"
+                    placeholder="本机部署通常不需要"
+                    disabled={!isOwner || busy}
+                    onChange={event =>
+                      setEndpointForm({ ...endpointForm, api_key: event.target.value })
+                    }
+                  />
+                </label>
+                <label>
+                  <span className="field-label">文本模型名（可留空）</span>
+                  <input
+                    value={endpointForm.text_model ?? ''}
+                    placeholder="例如 qwen2.5-7b-instruct"
+                    disabled={!isOwner || busy}
+                    onChange={event =>
+                      setEndpointForm({ ...endpointForm, text_model: event.target.value })
+                    }
+                  />
+                </label>
+                <label>
+                  <span className="field-label">视觉模型名（可留空）</span>
+                  <input
+                    value={endpointForm.vision_model ?? ''}
+                    placeholder="例如 qwen2.5-vl-7b"
+                    disabled={!isOwner || busy}
+                    onChange={event =>
+                      setEndpointForm({ ...endpointForm, vision_model: event.target.value })
+                    }
+                  />
+                </label>
+                <button className="primary-button" type="submit" disabled={!isOwner || busy}>
+                  保存端点
+                </button>
+              </form>
+            </details>
           </>
         )}
       </section>

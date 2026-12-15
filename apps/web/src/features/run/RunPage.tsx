@@ -4,6 +4,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   cancelJob,
   deleteJob,
+  getJobModelCalls,
   getMe,
   getModels,
   getRun,
@@ -12,7 +13,7 @@ import {
   rerunJob,
   type ModelCatalog,
 } from '../../api/client'
-import type { Job, JobFailure, JobStatus } from '../../types'
+import type { AgentRole, Job, JobFailure, JobStatus } from '../../types'
 import {
   EmptyState,
   ErrorState,
@@ -24,6 +25,7 @@ import {
 } from '../../components'
 import { IconInfo, IconRefresh, IconX } from '../../components/icons'
 import { useToast } from '../../components/Toast'
+import { AgentChain, ChainHint } from './AgentChain'
 import { statusText } from '../../lib/constants'
 
 /** 失败类别 → 中文标签，便于用户一眼看出是哪一层出的问题。 */
@@ -91,14 +93,14 @@ function remediationFor(failure: JobFailure): Remediation {
       return {
         label: '重新提交素材',
         kind: 'navigate',
-        to: '/analysis/new',
+        to: '/new',
         note: '问题出在素材本身，需要换一份素材后重新提交分析。',
       }
     case 'FIX_INPUT':
       return {
         label: '返回新建分析',
         kind: 'navigate',
-        to: '/analysis/new',
+        to: '/new',
         note: '请调整提交内容后重新发起分析。',
       }
     case 'RESTART_TO_HEAL':
@@ -116,6 +118,33 @@ function remediationFor(failure: JobFailure): Remediation {
     default:
       return { label: '', kind: 'none', note: '' }
   }
+}
+
+/** 能力链路的中文名。枚举来自后端 model_ledger.CAPABILITIES。 */
+function capabilityLabel(capability: string): string {
+  switch (capability) {
+    case 'vision':
+      return '视觉'
+    case 'asr':
+      return '语音'
+    case 'ocr':
+      return '画面文字'
+    case 'text':
+      return '文本'
+    default:
+      return capability
+  }
+}
+
+/**
+ * 延迟的可读写法。
+ *
+ * 阈值取 1 秒：模型调用里 800 毫秒和 8 秒是完全不同的体验，把前者写成
+ * 「0.8 秒」会让人以为它和「0.08 秒」差不多；后者写成「8000 毫秒」又没人读得懂。
+ */
+function formatLatency(ms: number): string {
+  if (ms < 1000) return `${Math.round(ms)} 毫秒`
+  return `${(ms / 1000).toFixed(1)} 秒`
 }
 
 export function RunPage() {
@@ -153,7 +182,22 @@ export function RunPage() {
     notifyOnChangeProps: ['data', 'isLoading', 'isError', 'isFetching', 'status'],
   })
   const data = runQuery.data
+  // 本次运行真实调用过哪些模型（不是「当前配置」）。任务结束才刷新意义不大，
+  // 运行中也刷：观察者一帧一帧调模型，看到次数往上走才说明链路真的在动。
+  const modelCallsQuery = useQuery({
+    queryKey: ['model-calls', jobId],
+    queryFn: () => getJobModelCalls(jobId as string),
+    enabled: Boolean(jobId) && !isMockApi,
+  })
+  const modelCalls = modelCallsQuery.data
   const [actionError, setActionError] = React.useState('')
+  // 协作链上的筛选：点角色只看它做的步骤。
+  const [roleFilter, setRoleFilter] = React.useState<AgentRole | null>(null)
+  const visibleSteps = React.useMemo(() => {
+    if (!data) return []
+    if (!roleFilter) return data.steps
+    return data.steps.filter(step => (step.role ?? 'gate') === roleFilter)
+  }, [data, roleFilter])
 
   // 任务从「进行中」翻到终态时自动打开结果页——否则进度条走到 100% 就没有
   // 下一步了。要求真的观察到状态变化，所以直接打开一个已完成的历史任务不会触发。
@@ -207,8 +251,8 @@ export function RunPage() {
     return (
       <div className="page">
         <PageHeader
-          eyebrow="Agent Run"
-          title="Agent Run 详情"
+          eyebrow="运行轨迹"
+          title="执行详情"
           description="还没有可查看的执行记录"
         />
         <EmptyState message="请先在「新建分析」里提交一份课堂素材，执行记录会出现在这里。" />
@@ -219,9 +263,9 @@ export function RunPage() {
   return (
     <div className="page">
       <PageHeader
-        eyebrow="Agent Run"
-        title={data?.job.title ?? 'Agent Run 详情'}
-        description={`${jobId} · 结构化执行记录，不展示模型私有思维链。`}
+        eyebrow="运行轨迹"
+        title={data?.job.title ?? '执行详情'}
+        description={`任务 ${String(jobId).slice(0, 8)} · 结构化执行记录，不展示模型私有思维链。`}
         action={
           <div className="header-actions">
             <button
@@ -360,8 +404,20 @@ export function RunPage() {
             <div className="big-progress">
               <span style={{ width: `${data.job.progress}%` }} />
             </div>
+
+            {/* 三个智能体不是画在文档里的三角，而是这条链：观测者看、计算者算、
+                表述者写、校验门决定能不能发。点任一角色只看它做的步骤。 */}
+            <AgentChain steps={data.steps} active={roleFilter} onToggle={setRoleFilter} />
+            {roleFilter && (
+              <ChainHint
+                role={roleFilter}
+                count={data.steps.filter(step => (step.role ?? 'gate') === roleFilter).length}
+                onClear={() => setRoleFilter(null)}
+              />
+            )}
+
             <div className="step-list">
-              {data.steps.map(step => (
+              {visibleSteps.map(step => (
                 <StepRow key={step.id} step={step} />
               ))}
             </div>
@@ -369,25 +425,81 @@ export function RunPage() {
 
           <aside className="run-side">
             <section className="panel">
-              <h3 className="section-title">资源摘要</h3>
+              <h3 className="section-title">本次模型调用</h3>
               {/*
-                这里原先写死了「Provider: local-fake / Model: deterministic-v1」。
-                那是模型接入之前的占位值，换成真实模型后它们就变成了一句假话——
-                而这一页的全部意义是「可追溯」。现在改为显示工作区当前实际
-                生效的模型，并明确标注这是「当前配置」而非「本次运行的快照」：
-                我们只在指标里记了每次调用的模型，没有把它落到任务行上。
+                这里此前显示的是「当前配置」，页脚还标了「（当前配置）」免责。
+                但那回答不了「这次到底谁在跑」——换了基底模型之后，配置写着新模型、
+                任务里却可能还是旧缓存，光看配置无法分辨。
+                现在优先展示真实调用台账；没有记录就如实说没有记录。
               */}
-              {modelsQuery.isLoading ? (
-                <p className="muted-line">正在读取模型配置…</p>
-              ) : catalog ? (
+              {isMockApi ? (
+                <p className="muted-line">离线示例模式不会调用真实模型。</p>
+              ) : modelCallsQuery.isLoading ? (
+                <p className="muted-line">正在读取调用记录…</p>
+              ) : modelCalls?.recorded ? (
                 <>
+                  <div className="model-call-list">
+                    {modelCalls.entries.map(entry => (
+                      <div
+                        key={`${entry.provider}:${entry.model}:${entry.capability}`}
+                        className="model-call-row"
+                      >
+                        <div className="model-call-id">
+                          <b>{entry.model}</b>
+                          <small>
+                            {capabilityLabel(entry.capability)} · {entry.provider}
+                          </small>
+                        </div>
+                        <div className="model-call-nums">
+                          <span>{entry.calls} 次</span>
+                          {entry.failed > 0 && (
+                            <span className="model-call-failed">{entry.failed} 次失败</span>
+                          )}
+                          {entry.avgLatencyMs != null && (
+                            <span>平均 {formatLatency(entry.avgLatencyMs)}</span>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                  <div className="model-call-total">
+                    <span>共 {modelCalls.totalCalls} 次调用</span>
+                    {modelCalls.failedCalls > 0 && (
+                      <span className="model-call-failed">
+                        {modelCalls.failedCalls} 次失败
+                      </span>
+                    )}
+                    <span>
+                      成本：
+                      {modelCalls.cost != null
+                        ? // 已知为 0 就是免费——写「$0.0000」会让人以为在暗示
+                          // 「只是四舍五入到 0」，而它其实是明确的免费档。
+                          modelCalls.cost === 0
+                          ? '免费'
+                          : `$${modelCalls.cost.toFixed(4)}`
+                        : modelCalls.costKnownCalls > 0
+                          ? `部分未知（${modelCalls.costKnownCalls}/${modelCalls.totalCalls} 次已知）`
+                          : '未知'}
+                    </span>
+                  </div>
+                </>
+              ) : (
+                <p className="muted-line">
+                  本次运行没有留下调用记录。可能是任务还没走到观测阶段，或者用了不经过
+                  模型网关的本地产能（例如确定性占位模型）。
+                </p>
+              )}
+
+              {catalog && (
+                <details className="model-config-details">
+                  <summary>当前工作区配置</summary>
                   <KeyValue
                     label="视觉模型"
-                    value={`${labelOf(catalog, catalog.vision_model, 'vision')}（当前配置）`}
+                    value={labelOf(catalog, catalog.vision_model, 'vision')}
                   />
                   <KeyValue
                     label="文本模型"
-                    value={`${labelOf(catalog, catalog.chat_model, 'text')}（当前配置）`}
+                    value={labelOf(catalog, catalog.chat_model, 'text')}
                   />
                   <KeyValue
                     label="数据流向"
@@ -398,11 +510,9 @@ export function RunPage() {
                         : '全部在本机完成'
                     }
                   />
-                </>
-              ) : (
-                <p className="muted-line">暂时读不到模型配置。</p>
+                </details>
               )}
-              <KeyValue label="产物" value={`${data.steps.length} 个执行节点`} />
+              <KeyValue label="执行节点" value={`${data.steps.length} 个`} />
             </section>
             <section className="panel callout">
               <span>

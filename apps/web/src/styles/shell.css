@@ -804,3 +804,17 @@
   gap: 12px;
   margin-top: 12px;
 }
+
+/* 次要入口：与主 CTA 并排时不能抢视觉，否则两个「新建」长得一样，用户分不清。 */
+.agent-cta--ghost {
+  background: transparent;
+  color: var(--text-secondary, var(--text-tertiary));
+  border-color: var(--border);
+  margin-top: calc(-1 * var(--space-2));
+}
+
+.agent-cta--ghost:hover {
+  background: var(--surface-raised, transparent);
+  color: var(--text-primary);
+  border-color: var(--accent);
+}

@@ -75,6 +75,36 @@ class WorkspaceMember(Base):
     )
 
 
+class ModelEndpoint(IdTimestampMixin, Base):
+    """用户自建的 OpenAI 兼容模型端点。
+
+    存在的理由只有一个：底层模型会被反复替换。把「换模型」做成改一个环境变量
+    加一行代码，等于每次换模型都要回来改程序；做成一条数据，界面里填完即刻生效。
+
+    ``api_key`` 以**明文**保存在本机数据库里。这是刻意的取舍：加密需要一把
+    独立的密钥，而它最终也要存在同一台机器上，只是把「读这张表」换成
+    「读那张表 + 读密钥」，安全性提升有限，却会让「换模型」这件事多一个
+    失败点。界面上必须如实告知这一点，不假装它是加密的。
+    """
+
+    __tablename__ = "model_endpoints"
+    __table_args__ = (
+        UniqueConstraint("workspace_id", "label", name="uq_model_endpoints_label"),
+    )
+
+    workspace_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False
+    )
+    #: 界面上的显示名，同时用于生成模型条目的说明文字。
+    label: Mapped[str] = mapped_column(String(64), nullable=False)
+    #: OpenAI 兼容根地址，例如 ``http://127.0.0.1:11434/v1``。
+    base_url: Mapped[str] = mapped_column(String(512), nullable=False)
+    api_key: Mapped[str] = mapped_column(String(512), nullable=False, default="")
+    #: 该端点上的模型名。任一项为空表示这条端点不提供该能力。
+    text_model: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    vision_model: Mapped[str | None] = mapped_column(String(128), nullable=True)
+
+
 class WorkspacePolicy(Base):
     """工作区级策略（模型出境 + 模型选择）。
 
@@ -221,6 +251,9 @@ class AgentRun(IdTimestampMixin, Base):
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="INITIALIZING")
     checkpoint_id: Mapped[str | None] = mapped_column(String(255))
     checkpoint_state_json: Mapped[dict[str, Any] | None] = mapped_column(JSON)
+    # 本次运行的观察快照（引擎负载 + 模型原话）。续跑时读它，而不是重新观察：
+    # 既省掉重复的模型调用，也保证「复核过的内容」就是「发布的内容」。
+    input_snapshot_json: Mapped[dict[str, Any] | None] = mapped_column(JSON)
     plan_json: Mapped[dict[str, Any] | None] = mapped_column(JSON)
     prompt_version: Mapped[str | None] = mapped_column(String(64))
     worker_task_id: Mapped[str | None] = mapped_column(String(255))
@@ -266,11 +299,33 @@ class ToolCall(IdTimestampMixin, Base):
 
 class ModelCall(IdTimestampMixin, Base):
     __tablename__ = "model_calls"
-    __table_args__ = (Index("ix_model_calls_tool", "tool_call_id"),)
-
-    tool_call_id: Mapped[UUID] = mapped_column(
-        Uuid(as_uuid=True), ForeignKey("tool_calls.id", ondelete="CASCADE"), nullable=False
+    __table_args__ = (
+        Index("ix_model_calls_tool", "tool_call_id"),
+        Index("ix_model_calls_job", "job_id"),
     )
+
+    #: 工具调用内的模型调用。**可空**：生产链路的观测者直接调模型，
+    #: 不经过 ToolRegistry，也就没有 tool_call 记录。原先这里是 NOT NULL，
+    #: 结果是「每一次真实调用都无法记账」，`model_calls` 长期是空表，
+    #: 成本与模型版本都无从追溯。空值表示「这次调用不属于某个工具调用」，
+    #: 不是「不知道属于谁」。
+    tool_call_id: Mapped[UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("tool_calls.id", ondelete="CASCADE")
+    )
+    #: 直接挂任务与步骤：按任务聚合调用次数/耗时是界面最常做的查询，
+    #: 不该为了拿到这两个值去 join 四张表。
+    job_id: Mapped[UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("analysis_jobs.id", ondelete="CASCADE", name="fk_model_calls_job"),
+    )
+    step_id: Mapped[UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("agent_steps.id", ondelete="SET NULL", name="fk_model_calls_step"),
+    )
+    #: 这次调用用哪条能力链路：text / vision / asr / ocr。
+    #: 同一个工作区里两种模型可能来自不同 Provider，混在一起统计会误导。
+    capability: Mapped[str] = mapped_column(String(32), nullable=False, default="text")
+
     provider: Mapped[str] = mapped_column(String(64), nullable=False)
     model: Mapped[str] = mapped_column(String(128), nullable=False)
     model_revision: Mapped[str | None] = mapped_column(String(128))

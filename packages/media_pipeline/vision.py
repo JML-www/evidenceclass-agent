@@ -106,6 +106,7 @@ class LimitedFrameObserver:
         frame: SampledFrame,
         *,
         context: InvocationContext | None = None,
+        extra_instruction: str = "",
     ) -> LimitedFrameObservation:
         invocation = context or InvocationContext(
             prompt_version=VISION_POLICY_VERSION,
@@ -113,9 +114,14 @@ class LimitedFrameObserver:
             timeout_seconds=60.0,
             max_output_tokens=1024,
         )
+        # 每个调用方可能有更具体的观察要求（例如「只数人数」）。把它追加在策略指令后面，
+        # 而不是替换它：契约本身不允许被调用方改写，只能被补充。
+        instruction = _instruction()
+        if extra_instruction.strip():
+            instruction = f"{instruction}\nAdditional focus: {extra_instruction.strip()}"
         request = StructuredVisionRequest(
             image_refs=[frame.object_ref],
-            instruction=_instruction(),
+            instruction=instruction,
             response_schema=LimitedVisionInference.model_json_schema(),
             schema_name="observable_classroom_labels_v1",
             context=invocation,

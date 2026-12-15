@@ -7,6 +7,8 @@ import './styles/global.css'
 import './styles/shell.css'
 // 证据浏览器重排后的样式，命名空间 ev-*，同样不覆盖其他页面。
 import './styles/evidence.css'
+// 收尾层：品牌标记、键盘焦点、禁用态与窄屏布局。放最后才能覆盖前面的规则。
+import './styles/polish.css'
 
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>

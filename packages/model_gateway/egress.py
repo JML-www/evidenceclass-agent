@@ -143,7 +143,15 @@ def channel_allowed(policy: str | EgressPolicy | None, channel: str) -> bool:
 #: 真正在**本进程内**完成推理、数据不出本机的 Provider。
 #: 刻意不含 ``funasr-http-local``：它是 HTTP 服务，可能跑在另一台机器上，
 #: 名字里的 "local" 只是相对于「公网大模型 API」而言，仍按出境处理。
-_LOCAL_PROVIDERS = frozenset({"local-qwen-temporary", "fake", "deterministic"})
+#:
+#: ``openai-compatible-loopback`` 是自建端点里 base_url 指向 127.0.0.1 /
+#: localhost 的那一类。它走 HTTP，但服务就在这台机器上，数据没有离开设备；
+#: 把它按出境拦下会让「本机 Ollama」在 local_only 策略下完全不可用。
+#: 同一份代码指向云端网关时用的是 ``openai-compatible``（不在这个集合里），
+#: 仍然要被拦——两者必须在装配时分开，而不是靠调用方记得传策略。
+_LOCAL_PROVIDERS = frozenset(
+    {"local-qwen-temporary", "fake", "deterministic", "openai-compatible-loopback"}
+)
 
 
 def is_external_provider(provider: str) -> bool:

@@ -28,6 +28,150 @@ from .errors import SchemaParseError, SemanticValidationError
 from .raw_responses import RawResponseSink
 
 
+def _skeleton_for(schema: dict[str, Any]) -> str:
+    """生成一个**本身合法**的填空样例。
+
+    关键点：样例必须能通过契约校验。之前给的样例 ``count: 0`` 配 ``regions: ["front"]``、
+    ``evidence: [""]``、``limitations: []`` 全部违反契约，模型照抄必然不合格——
+    那不是模型的问题，是样例本身就错。
+
+    局限（limitations）与证据（evidence）放显眼的占位句：模型照抄时留下的是
+    ``<...>`` 这种一眼可辨的文本，而不是看起来像真的空串。
+    """
+
+    example = _shape_example(schema)
+    if isinstance(example, dict):
+        for entry in example.get("labels") or []:
+            if isinstance(entry, dict) and not entry.get("evidence"):
+                entry["evidence"] = ["<one short sentence on what you see>"]
+        if not example.get("limitations"):
+            example["limitations"] = ["<what you could not determine in this frame>"]
+    return json.dumps(example, ensure_ascii=False, separators=(",", ":"))
+
+
+def _type_of(node: dict[str, Any]) -> str:
+    """把 JSON Schema 的一个节点压成类型名。"""
+
+    if node.get("type") == "array" or "items" in node:
+        return f"array<{_type_of(node.get('items') or {})}>"
+    if "anyOf" in node:
+        return "|".join(_type_of(option) for option in node["anyOf"])
+    if "const" in node:
+        return json.dumps(node["const"], ensure_ascii=False)
+    if "enum" in node:
+        return "|".join(json.dumps(item, ensure_ascii=False) for item in node["enum"])
+    return str(node.get("type", "any"))
+
+
+def _resolve_node(node: dict[str, Any], table: dict[str, Any]) -> dict[str, Any]:
+    ref = node.get("$ref")
+    if isinstance(ref, str):
+        return table.get(ref.rsplit("/", 1)[-1], {}) or {}
+    return node
+
+
+def _shape_example(
+    schema: dict[str, Any], *, depth: int = 0, defs: dict[str, Any] | None = None
+) -> Any:
+    """按 schema 生成一个**空壳实例**，让模型照着填，而不是照着 schema 抄。
+
+    实测（0.8B）：给字段清单时它把枚举值抄成 ``labels: ["raising_hand", ...]``；
+    给整份 schema 时它抄回 ``$defs``。给小模型一个「形状相同、值为占位」的对象，
+    比任何描述都有效——它只需要照着改值，不需要理解结构。
+
+    ``defs`` 必须显式往下传：子节点里的 ``$ref`` 指向根节点的 ``$defs``，
+    递归时若重新从子节点取 ``$defs``，会拿到空表，数组元素直接塌成 ``null``。
+    """
+
+    if depth > 4:
+        return None
+    table = defs if defs is not None else (schema.get("$defs") or {})
+    node = _resolve_node(schema, table)
+
+    if "const" in node:
+        return node["const"]
+    if "enum" in node:
+        return node["enum"][0] if node["enum"] else ""
+    if "anyOf" in node:
+        # 可空字段一律给 null：骨架本身必须「合法」。给 0 会让模型以为
+        # 「count=0 但 regions=["front"]」是允许的，而契约明确禁止
+        # 「零/未知计数声称可见区域」。
+        if any(item.get("type") == "null" for item in node["anyOf"]):
+            return None
+        options = [item for item in node["anyOf"] if item.get("type") != "null"]
+        return _shape_example(options[0], depth=depth + 1, defs=table) if options else None
+    kind = node.get("type")
+    if kind == "object" or node.get("properties"):
+        return {
+            name: _shape_example(child, depth=depth + 1, defs=table)
+            for name, child in (node.get("properties") or {}).items()
+        }
+    if kind == "array" or "items" in node:
+        item = node.get("items") or {}
+        resolved = _resolve_node(item, table)
+        label_enum = ((resolved.get("properties") or {}).get("label") or {}).get("enum")
+        if label_enum:
+            # 这类数组要求「每个枚举值一条」（契约是 minItems=6 的六标签清单）。
+            # 骨架只放一条的话，小模型会理解成「只列看到的那些」，于是少写四种，
+            # 校验直接判不合格——不是模型看错，是提示没说清要列全。
+            entries = []
+            for value in label_enum:
+                entry = _shape_example(item, depth=depth + 1, defs=table)
+                if isinstance(entry, dict):
+                    entry = {**entry, "label": value}
+                entries.append(entry)
+            return entries
+        if not resolved.get("properties"):
+            return []
+        return [_shape_example(item, depth=depth + 1, defs=table)]
+    if kind == "integer":
+        return 0
+    if kind == "number":
+        return 0.0
+    if kind == "boolean":
+        return True
+    if kind == "string":
+        return ""
+    return None
+
+
+def _compact_schema(schema: dict[str, Any], *, depth: int = 0) -> str:
+    """把 JSON Schema 压成一行字段清单。
+
+    为什么不能直接把 ``json.dumps(schema)`` 塞进 prompt：0.8B 这类小模型会**照抄**
+    整份 schema 当答案（实测返回的是 ``{"$defs": {...}}`` 本体，而不是字段值）。
+    ``$defs`` / ``minimum`` / ``title`` 是给校验器看的机器产物，不是给模型的说明。
+
+    这里只保留「字段名: 类型」，对象与数组元素下钻一层——再多小模型也读不动。
+    """
+
+    defs = schema.get("$defs") or {}
+    properties = schema.get("properties") or {}
+
+    def resolve(node: dict[str, Any]) -> dict[str, Any]:
+        ref = node.get("$ref")
+        if isinstance(ref, str):
+            return defs.get(ref.rsplit("/", 1)[-1], {}) or {}
+        return node or {}
+
+    parts: list[str] = []
+    for name, node in properties.items():
+        target = resolve(node)
+        if depth == 0 and target.get("properties"):
+            inner = _compact_schema(target, depth=depth + 1)
+            parts.append(f"{name}{{ {inner} }}" if inner else name)
+        elif node.get("type") == "array" or "items" in node:
+            item = resolve(node.get("items") or {})
+            if depth == 0 and item.get("properties"):
+                inner = _compact_schema(item, depth=depth + 1)
+                parts.append(f"{name}[ {inner} ]" if inner else f"{name}: array")
+            else:
+                parts.append(f"{name}: {_type_of(node)}")
+        else:
+            parts.append(f"{name}: {_type_of(node)}")
+    return ", ".join(parts)
+
+
 class LocalQwen35Adapter:
     """Load a local multimodal checkpoint without making it a core dependency."""
 
@@ -136,7 +280,9 @@ class LocalQwen35Adapter:
         ) from last_error
 
     def observe_structured(self, request: StructuredVisionRequest) -> StructuredVisionResult:
-        schema = json.dumps(request.response_schema, ensure_ascii=False, sort_keys=True)
+        # 只给「形状相同的空壳」：0.8B 抄 schema 或抄字段名清单都会跑偏，
+        # 照着填空才勉强稳定。字段含义由 request.instruction 负责。
+        skeleton = _skeleton_for(request.response_schema)
         content: list[dict[str, Any]] = [
             {"type": "image", "url": image_ref} for image_ref in request.image_refs
         ]
@@ -145,9 +291,15 @@ class LocalQwen35Adapter:
                 "type": "text",
                 "text": (
                     request.instruction
-                    + " Return one JSON object only. Do not infer identity, emotion, attention, "
-                    + "ability, diagnosis, discipline, or whole-lesson quality. Schema: "
-                    + schema
+                    + " Return exactly one JSON object with the same shape as this skeleton. "
+                    + "Keep EVERY label entry in the skeleton, one per label; when a label is "
+                    + "not visible set its count to 0 or null and leave evidence empty. "
+                    + "limitations must contain at least one concrete sentence about what you "
+                    + "could NOT determine from this single frame — never leave it empty. "
+                    + "Skeleton: "
+                    + skeleton
+                    + ". Do not infer identity, emotion, attention, ability, diagnosis, "
+                    + "discipline, or whole-lesson quality."
                 ),
             }
         )
@@ -370,8 +522,9 @@ def _vision_prompt(instruction: str, *, retry: bool) -> str:
             "two short strings of no more than twelve words each, and no item may repeat another. "
         ),
         (
-            "Every student behavior count must be no greater than visible_student_count. "
-            "Write every string in Simplified Chinese."
+            "Every student behavior count must be no greater than visible_student_count; "
+            "write null for any behavior you cannot count. Never write 0 because you are "
+            "unsure. Write every string in Simplified Chinese."
         ),
     ]
     if retry:
@@ -396,11 +549,11 @@ _VISION_OUTPUT_TEMPLATE = json.dumps(
         "observation": {
             "frame_id": "frame-1",
             "visible_student_count": 0,
-            "focused": 0,
-            "head_down_reading_or_writing": 0,
-            "hand_raised": 0,
-            "discussion": 0,
-            "distracted": 0,
+            "focused": None,
+            "head_down_reading_or_writing": None,
+            "hand_raised": None,
+            "discussion": None,
+            "distracted": None,
             "teacher": {
                 "teaching": False,
                 "blackboard_writing": False,

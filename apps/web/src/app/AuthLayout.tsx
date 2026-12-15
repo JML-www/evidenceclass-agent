@@ -33,7 +33,7 @@ export function AuthLayout({ children }: { children: React.ReactNode }) {
             都能回到证据。
           </h2>
           <p className="auth-aside__sub">
-            上传课堂素材，Agent 生成带时间戳的可核查观察，并在人工复核闭环中收敛成报告。
+            上传课堂素材，智能体生成带时间戳的可核查观察，并在人工复核闭环中收敛成报告。
           </p>
 
           <ul className="auth-aside__points">

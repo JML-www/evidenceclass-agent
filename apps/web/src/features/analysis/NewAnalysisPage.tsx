@@ -143,7 +143,7 @@ export function NewAnalysisPage() {
       <PageHeader
         eyebrow="新建分析"
         title="新建分析"
-        description="上传课堂素材，Agent 会生成带时间戳的可核查证据。"
+        description="上传课堂素材，智能体会生成带时间戳的可核查证据。"
       />
 
       <form className="form-layout" onSubmit={submit}>

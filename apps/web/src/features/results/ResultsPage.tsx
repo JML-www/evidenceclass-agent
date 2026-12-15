@@ -1,5 +1,5 @@
 import React from 'react'
-import { useLocation } from 'react-router-dom'
+import { useLocation, useParams } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import { artifactObjectUrl, fetchArtifactBlob, isMockApi, listArtifacts, listJobs } from '../../api/client'
 import {
@@ -50,8 +50,10 @@ export function ResultsPage() {
   // 一个演示 id，使 enabled 恒为真，未选任务时也会真的去请求后端并被 422 拒绝。
   // Mock 模式下列表本身就返回演示任务，不必在这里写死 id——
   // 写死的字符串会被打包器带进生产产物。
+  // 与证据页同理：路由参数优先，查询参数只作兼容旧链接用。
+  const params = useParams<{ jobId?: string }>()
   const jobId =
-    new URLSearchParams(location.search).get('job_id') ?? jobsQuery.data?.[0]?.id
+    params.jobId ?? new URLSearchParams(location.search).get('job_id') ?? jobsQuery.data?.[0]?.id
   const artifactsQuery = useQuery({
     queryKey: ['artifacts', jobId],
     queryFn: () => listArtifacts(jobId as string),
@@ -129,13 +131,22 @@ export function ResultsPage() {
   const hasAnyMetric = [metrics.focus, metrics.interaction, metrics.participation].some(
     value => value != null,
   )
+  // 「这份报告怎么来的」用到的两个事实：有几项指标真有值、任务最终停在哪个状态。
+  const metricCount = [
+    metrics.focus,
+    metrics.interaction,
+    metrics.participation,
+    metrics.teacherGuidance,
+    metrics.abnormalRate,
+  ].filter(value => value != null).length
+  const jobStatus = (jobsQuery.data ?? []).find(job => job.id === jobId)?.status
 
   return (
     <div className="page">
       <PageHeader
         eyebrow="结果"
         title="结果与问答"
-        description={jobId ? `本次课堂分析 · ${jobId}` : '还没有可查看的分析任务'}
+        description={jobId ? `任务 ${jobId.slice(0, 8)} · 指标与报告均来自本次运行的确定性产物` : '还没有可查看的分析任务'}
         action={
           <div className="header-actions">
             <button className="secondary-button" onClick={openReport}>
@@ -156,11 +167,83 @@ export function ResultsPage() {
         </div>
       )}
 
+      {/* 三方联合不是架构图上的三角，而是这一页的内容分工：
+          证据是观测者看的、数字是计算者算的、文字是表述者写的、
+          能不能发是校验门定的。每一项都标出「谁做的、模型参不参与」。 */}
+      <section className="panel provenance">
+        <div className="panel-toolbar">
+          <h2>这份报告怎么来的</h2>
+          <span className="muted">同一份证据，三种角色，一道门</span>
+        </div>
+        <ol className="provenance-list">
+          <li className="provenance-item role-observer">
+            <span className="role-chip role-observer">观测者</span>
+            <div>
+              <b>{evidenceItems.length} 条证据</b>
+              <p>
+                来自画面与语音，每条都带 Evidence ID 与时间点；可以调视觉/语音模型，
+                但只写「看到了什么」，不写数字。
+              </p>
+            </div>
+          </li>
+          <li className="provenance-item role-calculator">
+            <span className="role-chip role-calculator">计算者</span>
+            <div>
+              <b>
+                {metricCount > 0 ? `${metricCount} 项指标` : '本次没有可计算的指标'}
+              </b>
+              <p>
+                指标由确定性代码从证据计数算出，模型不参与算术；算不出时留空，
+                不写成 0。
+              </p>
+            </div>
+          </li>
+          <li className="provenance-item role-narrator">
+            <span className="role-chip role-narrator">表述者</span>
+            <div>
+              <b>{report ? '报告文字已生成' : '本次没有报告产物'}</b>
+              <p>
+                把指标与证据写成结论；可以调文本模型，但不能改数字，也不能推断因果
+                （情绪、能力、家庭）。
+              </p>
+            </div>
+          </li>
+          <li className="provenance-item role-gate">
+            <span className="role-chip role-gate">校验门</span>
+            <div>
+              <b>
+                {jobStatus === 'NEEDS_REVIEW'
+                  ? '被拦下，转人工复核'
+                  : jobStatus === 'SUCCEEDED'
+                    ? '通过 16 项检查后发布'
+                    : '未完成校验'}
+              </b>
+              <p>
+                规则判定，不调模型：任何结论缺少证据编号或出现禁止推断，都会被拦下，
+                产物一件不写。
+              </p>
+            </div>
+          </li>
+        </ol>
+      </section>
+
       <div className="result-grid">
         {analysisQuery.isLoading ? (
-          <LoadingState label="正在载入分析产物…" />
+          <section className="panel">
+            <LoadingState label="正在载入分析产物…" />
+          </section>
         ) : analysisQuery.isError ? (
-          <ErrorState onRetry={() => analysisQuery.refetch()} />
+          <section className="panel">
+            <ErrorState
+              message="分析产物读取失败"
+              hint={
+                analysisQuery.error instanceof Error
+                  ? analysisQuery.error.message
+                  : '产物可能已被清理，或存储目录不可访问。重新运行该任务可重新生成。'
+              }
+              onRetry={() => analysisQuery.refetch()}
+            />
+          </section>
         ) : !data ? (
           <section className="panel">
             <EmptyState message="当前任务暂无 AnalysisResult 产物，无法渲染真实指标。" />
@@ -203,7 +286,7 @@ export function ResultsPage() {
             {!hasAnyMetric && (
               <InfoBlock
                 title="本次没有可计算的指标"
-                text="模型在素材中识别到的行为标记（专注、低头、举手、讨论、分心）全部为 0，而指标需要行为计数作为输入，因此无法计算。常见原因是画面里缺少可辨识的课堂行为，或当前本地模型（0.8B）的行为识别能力不足。证据与报告产物本身是完整的，可在下方「关键发现」查看模型实际描述的内容。"
+                text="模型在素材中未能给出可核查的行为计数（专注、低头读写、举手、讨论、分心），因此无法计算指标。常见原因是画面里缺少可辨识的课堂行为，或模型无法把可见学生可靠地分解到五类行为。证据与报告产物本身是完整的，可在下方「关键发现」查看模型实际描述的内容。"
                 muted
               />
             )}
@@ -214,7 +297,7 @@ export function ResultsPage() {
           <div className="panel-toolbar">
             <h2>关键发现</h2>
             {evidenceItems.length > 0 && (
-              <span className="review-state review-pending">{evidenceItems.length} 条证据</span>
+              <span className="count-chip">{evidenceItems.length} 条证据</span>
             )}
           </div>
           {evidenceItems.length === 0 ? (

@@ -56,14 +56,20 @@ class BudgetTracker:
                 raise BudgetExceeded("agent deadline has passed")
 
     def check_available(self) -> None:
-        """Reject a call when the run can no longer start more work."""
+        """Reject a call when the run can no longer start more work.
+
+        These comparisons are ``>=`` on purpose.  ``before_step`` already treats
+        "usage has reached the limit" as exhausted, and a pre-check that used
+        ``>`` would let exactly one call slip past the ceiling it is supposed to
+        enforce — an off-by-one in the one place that must not have one.
+        """
 
         self._check_deadline()
-        if self.usage.steps > self.limits.max_steps:
+        if self.usage.steps >= self.limits.max_steps:
             raise BudgetExceeded("max_steps exceeded")
-        if self.usage.model_calls > self.limits.max_model_calls:
+        if self.usage.model_calls >= self.limits.max_model_calls:
             raise BudgetExceeded("max_model_calls exceeded")
-        if self.usage.tool_retries > self.limits.max_tool_retries:
+        if self.usage.tool_retries >= self.limits.max_tool_retries:
             raise BudgetExceeded("max_tool_retries exceeded")
         if self.usage.cost > self.limits.max_cost:
             raise BudgetExceeded("max_cost exceeded")

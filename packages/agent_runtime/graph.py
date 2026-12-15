@@ -7,13 +7,25 @@ without changing node contracts or checkpoint semantics.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from .budget import BudgetExceeded, BudgetLimits, BudgetTracker
 from .checkpoint import CheckpointStore
+from .perception_tools import (
+    PERCEPTION_TOOL_NAMES,
+    ComputeMetricsRequest,
+    IngestTranscriptRequest,
+    InspectAssetsRequest,
+    NarrateReportRequest,
+    ObserveFramesRequest,
+    TranscribeAudioRequest,
+    VerifyClaimsRequest,
+    build_perception_registry,
+)
 from .planner import ConstrainedPlanner, MediaCapabilities, PlannerPolicyError
-from .state import AgentState
+from .state import AgentState, GateSummary
+from .tools import ToolRegistry
 
 GRAPH_VERSION = "classroom-agent.v0.1"
 
@@ -53,10 +65,40 @@ class AgentGraph:
         planner: ConstrainedPlanner | None = None,
         checkpoints: CheckpointStore | None = None,
         budget_limits: BudgetLimits | None = None,
+        tools: ToolRegistry | None = None,
     ) -> None:
         self.planner = planner or ConstrainedPlanner()
         self.checkpoints = checkpoints or CheckpointStore()
         self.budget_limits = budget_limits or BudgetLimits()
+        #: Every action the graph performs goes through this registry, so the
+        #: workspace boundary, timeouts and bounded retries apply to the graph as
+        #: they always claimed to.  The default registry binds no observation
+        #: backend, which yields explicit "not observed" results rather than
+        #: fabricated ones — see ``perception_tools.NullObservationBackend``.
+        self.tools = tools if tools is not None else build_perception_registry()
+
+    def _invoke(
+        self, name: str, payload: object, state: AgentState, context: Mapping[str, Any]
+    ) -> Any:
+        """Call one registered tool, enforcing the graph's own allow-list.
+
+        Returns the tool's **output model**, not the ``ToolCallResult`` wrapper:
+        callers care about the payload, and unwrapping in one place keeps the
+        node bodies readable.
+
+        ``context`` may carry a ``budget_tracker``; when it does, the registry
+        charges the call against it before running, which is what closes the gap
+        where cost limits existed but were never consulted.
+        """
+
+        call = self.tools.invoke(
+            name,
+            payload,  # type: ignore[arg-type]
+            workspace_id=str(context.get("workspace_id", "")),
+            allowed_tools=PERCEPTION_TOOL_NAMES,
+            budget=context.get("budget_tracker"),
+        )
+        return call.output
 
     def route(self, state: AgentState, context: Mapping[str, Any] | None = None) -> str:
         context = context or {}
@@ -117,6 +159,78 @@ class AgentGraph:
             return "narrate_report"
         raise GraphRunError(f"no edge defined from node {node}")
 
+    def _verify_claims(
+        self, state: AgentState, context: dict[str, Any]
+    ) -> tuple[AgentState, str]:
+        """Run the deterministic gate over the drafted report, or record its absence.
+
+        This node used to write ``trace="claims verified"`` without verifying
+        anything, which is why the worker could publish a report that had never
+        met the sixteen checks.  Three outcomes are now distinguished explicitly:
+
+        * a draft was supplied and passed -> ``state.gate.publishable`` is true;
+        * a draft was supplied and rejected -> ``issue_count`` feeds
+          ``verifier_failures`` so the existing edge routes to repair or review;
+        * no draft was supplied -> ``state.gate`` stays ``None`` and the trace says
+          so, because "not checked" must never look like "checked and passed".
+
+        The call goes through the registry like every other action, so the
+        workspace boundary and the timeout policy apply here too.
+        """
+
+        draft = context.get("draft_report")
+        verdict = self._invoke(
+            "verify_claims",
+            VerifyClaimsRequest(
+                workspace_id=str(context.get("workspace_id", "")),
+                draft_report=draft if isinstance(draft, str) else None,
+                job_id=(str(context["job_id"]) if context.get("job_id") else None),
+                evidence_ids=[
+                    str(item)
+                    for item in (context.get("evidence_ids") or state.evidence_ids)
+                ],
+                evidence_jobs={
+                    str(key): str(value)
+                    for key, value in (context.get("evidence_jobs") or {}).items()
+                },
+                analysis_result=context.get("analysis_result"),
+                artifact_values=context.get("artifact_values"),
+                mode=state.mode if state.mode != "structured" else "video",
+            ),
+            state,
+            context,
+        )
+
+        if not verdict.gate_ran:
+            context["verifier_failures"] = 0
+            context["numeric_inconsistent"] = False
+            state = _update(
+                state,
+                "verify_claims",
+                gate=None,
+                trace="claims not verified: no draft report supplied",
+            )
+            return state, self.route(state, context)
+
+        gate = GateSummary(
+            publishable=bool(verdict.publishable),
+            checked_claims=verdict.checked_claims,
+            issue_count=verdict.issue_count,
+            issue_codes=list(verdict.issue_codes),
+        )
+        context["verifier_failures"] = gate.issue_count
+        context["numeric_inconsistent"] = False
+        if gate.publishable:
+            trace = f"claims verified: {gate.checked_claims} claims, gate passed"
+        else:
+            codes = ",".join(gate.issue_codes)
+            trace = (
+                f"claims rejected: {gate.issue_count} issues "
+                f"across {gate.checked_claims} claims ({codes})"
+            )
+        state = _update(state, "verify_claims", gate=gate, trace=trace)
+        return state, self.route(state, context)
+
     def run(
         self,
         state: AgentState,
@@ -124,6 +238,7 @@ class AgentGraph:
         context: Mapping[str, Any] | None = None,
         crash_after: str | None = None,
         resume: bool = False,
+        on_node: Callable[[str, AgentState], None] | None = None,
     ) -> AgentState:
         context = context if isinstance(context, dict) else dict(context or {})
         if resume:
@@ -131,11 +246,20 @@ class AgentGraph:
             if state.requires_review:
                 decision = context.get("review_decision")
                 if decision in {"APPROVED", "MODIFIED"}:
+                    # Prefer the target recorded in the checkpoint.  ``context`` may
+                    # still override it, but only explicitly — the old default
+                    # ("compute_metrics") silently ignored what the checkpoint said.
+                    target = (
+                        context.get("resume_node")
+                        or state.resume_node
+                        or state.current_node
+                    )
                     state = state.model_copy(
                         update={
                             "requires_review": False,
                             "final_status": None,
-                            "current_node": str(context.get("resume_node", "compute_metrics")),
+                            "resume_node": None,
+                            "current_node": str(target),
                         }
                     )
                 elif decision == "REJECTED":
@@ -150,22 +274,58 @@ class AgentGraph:
                 else:
                     return state
         tracker = BudgetTracker(self.budget_limits, usage=None)
+        # Share one tracker between the node loop and every tool call.  Before
+        # this, the loop charged steps and the registry charged nothing, so a
+        # tool could retry past every limit the graph thought it enforced.
+        context.setdefault("budget_tracker", tracker)
         try:
             while True:
                 node = state.current_node
                 tracker.before_step()
+                # 节点开始执行的钩子。放在预算检查之后、真正干活之前：
+                # 只报告「这个节点确实要跑了」，不预测它会不会成功——
+                # 失败由终态事件说明，中间过程不做预言。
+                if on_node is not None:
+                    on_node(node, state)
                 self.checkpoints.save_started(state, node)
                 if node == "initialize":
                     state = _update(state, "initialize", trace="initialized")
                     next_node = "inspect_assets"
                 elif node == "inspect_assets":
-                    if context.get("asset_valid", True) is False:
+                    declared_refs = context.get("asset_refs")
+                    inspection = self._invoke(
+                        "inspect_assets",
+                        InspectAssetsRequest(
+                            workspace_id=str(context.get("workspace_id", "")),
+                            asset_refs=(
+                                None
+                                if declared_refs is None
+                                else [str(item) for item in declared_refs]
+                            ),
+                        ),
+                        state,
+                        context,
+                    )
+                    if context.get("asset_valid", True) is False or inspection.valid is False:
+                        reason = inspection.reason or "asset inspection failed"
                         state = _update(
-                            state, node, final_status="FAILED", trace="asset inspection failed"
+                            state,
+                            node,
+                            final_status="FAILED",
+                            trace=f"asset inspection failed: {reason}",
                         )
                         next_node = "fail_job"
+                    elif inspection.valid is None:
+                        state = _update(
+                            state,
+                            node,
+                            trace="assets not inspected: no asset references declared",
+                        )
+                        next_node = "capability_router"
                     else:
-                        state = _update(state, node, trace="assets inspected")
+                        state = _update(
+                            state, node, trace=f"assets inspected: {inspection.inspected}"
+                        )
                         next_node = "capability_router"
                 elif node == "capability_router":
                     state = _update(state, node, trace="capabilities routed")
@@ -195,17 +355,95 @@ class AgentGraph:
                         state = _update(state, node, plan=plan, trace="structured plan accepted")
                         next_node = self.route(state, context)
                 elif node == "transcribe_audio":
-                    state = _update(state, node, trace="audio transcribed")
+                    transcript = self._invoke(
+                        "transcribe_audio",
+                        TranscribeAudioRequest(
+                            workspace_id=str(context.get("workspace_id", "")),
+                            asset_ref=str(context.get("audio_asset_ref", "")),
+                        ),
+                        state,
+                        context,
+                    )
+                    context["transcript_observed"] = transcript.observed
+                    context["transcript_segments"] = list(transcript.segments)
+                    if transcript.observed:
+                        trace = f"audio transcribed: {len(transcript.segments)} segments"
+                    else:
+                        trace = (
+                            "audio not transcribed: "
+                            f"{transcript.backend} produced no transcript"
+                        )
+                    state = _update(state, node, trace=trace)
                     next_node = "observe_media"
                 elif node in {"observe_media", "observe_image"}:
                     calls = int(context.get("vlm_calls", 0)) + 1
                     context["vlm_calls"] = calls
+                    frames = [
+                        (str(pair[0]), int(pair[1]))
+                        for pair in context.get("frames") or ()
+                        if isinstance(pair, (list, tuple)) and len(pair) == 2
+                    ]
+                    observation = self._invoke(
+                        "observe_frames",
+                        ObserveFramesRequest(
+                            workspace_id=str(context.get("workspace_id", "")),
+                            frames=frames,
+                            instruction=str(context.get("observation_instruction", "")),
+                        ),
+                        state,
+                        context,
+                    )
+                    context["observations_observed"] = observation.observed
+                    context["observation_records"] = [
+                        record.model_dump(mode="json") for record in observation.observations
+                    ]
+                    if observation.observed:
+                        trace = (
+                            f"media observed: {len(observation.observations)} frames "
+                            f"by {observation.backend}"
+                        )
+                    else:
+                        trace = (
+                            "media not observed: "
+                            f"{observation.backend} produced no observation"
+                        )
                     state = _update(
-                        state, node, tool_calls=state.tool_calls + 1, trace="media observed"
+                        state, node, tool_calls=state.tool_calls + 1, trace=trace
                     )
                     next_node = "validate_observations"
                 elif node == "ingest_transcript":
-                    state = _update(state, node, trace="transcript ingested")
+                    supplied_segments = [
+                        str(item) for item in context.get("transcript_segments") or ()
+                    ]
+                    ingestion = self._invoke(
+                        "ingest_transcript",
+                        IngestTranscriptRequest(
+                            workspace_id=str(context.get("workspace_id", "")),
+                            asset_ref=str(context.get("audio_asset_ref", "")),
+                            segments=supplied_segments,
+                        ),
+                        state,
+                        context,
+                    )
+                    if ingestion.ingested:
+                        merged = list(
+                            dict.fromkeys([*state.evidence_ids, *ingestion.evidence_ids])
+                        )
+                        state = _update(
+                            state,
+                            node,
+                            evidence_ids=merged,
+                            trace=(
+                                "transcript ingested: "
+                                f"{ingestion.segment_count} segments"
+                            ),
+                        )
+                    else:
+                        state = _update(
+                            state,
+                            node,
+                            trace="transcript not ingested: no segments supplied",
+                        )
                     next_node = "narrate_report"
                 elif node == "validate_observations":
                     state = _update(state, node, trace="observations validated")
@@ -226,19 +464,105 @@ class AgentGraph:
                         node,
                         requires_review=True,
                         final_status="NEEDS_REVIEW",
+                        # Review is entered from validate_observations; the normal
+                        # continuation from there is metric computation.  Recording
+                        # it here is what lets resume read the target from the
+                        # checkpoint instead of trusting a caller-supplied string.
+                        resume_node="compute_metrics",
                         trace="human review requested",
                     )
                     self.checkpoints.save_succeeded(state, node)
                     return state
                 elif node == "compute_metrics":
-                    state = _update(state, node, trace="metrics computed")
-                    next_node = "narrate_report"
+                    metrics = self._invoke(
+                        "compute_metrics",
+                        ComputeMetricsRequest(
+                            workspace_id=str(context.get("workspace_id", "")),
+                            structured_payload=context.get("structured_payload"),
+                        ),
+                        state,
+                        context,
+                    )
+                    if metrics.payload_supplied:
+                        context["analysis_result"] = metrics.result
+                        context["artifact_values"] = metrics.result
+                        merged = list(dict.fromkeys([*state.evidence_ids, *metrics.evidence_ids]))
+                        state = _update(
+                            state,
+                            node,
+                            evidence_ids=merged,
+                            trace=(
+                                f"metrics computed: {len(metrics.evidence_ids)} evidence rows "
+                                f"from {metrics.frame_count} frames"
+                            ),
+                        )
+                        next_node = "narrate_report"
+                    else:
+                        # No structured payload means there was nothing to compute over.
+                        # Continuing to publish would emit a report with no metrics at
+                        # all — exactly the "success looks like nothing happened"
+                        # failure this project exists to prevent.  Fail instead, with a
+                        # trace that says what was missing.
+                        state = _update(
+                            state,
+                            node,
+                            final_status="FAILED",
+                            trace=(
+                                "metrics not computed: no structured payload supplied; "
+                                "run failed rather than publishing an empty report"
+                            ),
+                        )
+                        next_node = "fail_job"
                 elif node == "narrate_report":
-                    state = _update(state, node, trace="report narrated")
+                    supplied = context.get("draft_report")
+                    if isinstance(supplied, str) and supplied.strip():
+                        # A draft was handed in (the worker may already have one).
+                        # Re-running the narrator would duplicate work or overwrite
+                        # a reviewed text, so the supplied draft is kept as-is.
+                        state = _update(
+                            state,
+                            node,
+                            trace=f"report draft supplied: {len(supplied)} chars",
+                        )
+                    else:
+                        narration = self._invoke(
+                            "narrate_report",
+                            NarrateReportRequest(
+                                workspace_id=str(context.get("workspace_id", "")),
+                                mode=state.mode,
+                                analysis_result=context.get("analysis_result"),
+                                evidence_ids=[str(item) for item in state.evidence_ids],
+                                instruction=str(context.get("narration_instruction", "")),
+                            ),
+                            state,
+                            context,
+                        )
+                        if narration.drafted and narration.draft:
+                            # The draft is what the gate will check.  Storing it in
+                            # the context is what connects narration to verification;
+                            # before this, no draft existed and the gate could not run.
+                            context["draft_report"] = narration.draft
+                            state = _update(
+                                state,
+                                node,
+                                trace=(
+                                    f"report drafted: {len(narration.draft)} chars "
+                                    f"by {narration.narrator}"
+                                ),
+                            )
+                        else:
+                            context.pop("draft_report", None)
+                            state = _update(
+                                state,
+                                node,
+                                trace=(
+                                    "report not drafted: "
+                                    f"{narration.narrator} produced no text"
+                                ),
+                            )
                     next_node = "verify_claims"
                 elif node == "verify_claims":
-                    state = _update(state, node, trace="claims verified")
-                    next_node = self.route(state, context)
+                    state, next_node = self._verify_claims(state, context)
                 elif node == "revise_report":
                     tracker.before_repair()
                     state = _update(
@@ -257,7 +581,44 @@ class AgentGraph:
                         )
                         self.checkpoints.save_succeeded(state, node)
                         return state
-                    state = _update(state, node, final_status="SUCCEEDED", trace="report published")
+                    # 「没有证据也可以成功」是这个系统最初要消灭的病。
+                    # ``compute_metrics`` 已经会为「无输入」拦一次，但转写路径根本
+                    # 不经过它：没给转写分段时，图会一路走到这里，把一份既没有证据
+                    # 也没有正文的报告标成 SUCCEEDED。发布前的这道检查堵的就是这条路。
+                    if not state.evidence_ids:
+                        state = _update(
+                            state,
+                            node,
+                            final_status="FAILED",
+                            trace=(
+                                "publication refused: no evidence was produced, "
+                                "so there is nothing to publish"
+                            ),
+                        )
+                        self.checkpoints.save_succeeded(state, node)
+                        return state
+                    if state.gate is not None and not state.gate.publishable:
+                        # 防御性：正常情况下 route 已经把未过门的结论送去返修或复核。
+                        state = _update(
+                            state,
+                            node,
+                            final_status="NEEDS_REVIEW",
+                            trace="publication blocked: the gate did not pass",
+                        )
+                        self.checkpoints.save_succeeded(state, node)
+                        return state
+                    # 有证据、但没草稿：正文是空的，校验门没跑过。发布可以继续
+                    # （证据本身是产物），但状态描述必须写明「没有可校验的正文」，
+                    # 不能让读者以为「检查过并通过了」。
+                    trace = (
+                        "report published"
+                        if state.gate is not None
+                        else (
+                            "report published without a verified draft: "
+                            "no report text was produced"
+                        )
+                    )
+                    state = _update(state, node, final_status="SUCCEEDED", trace=trace)
                     self.checkpoints.save_succeeded(state, node)
                     return state
                 elif node == "fail_job":
